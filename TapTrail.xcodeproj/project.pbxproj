@@ -1,0 +1,195 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A972000000000000000000C8 /* TapTrailApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A97200000000000000000064; };
+		A972000000000000000000C9 /* RecordPaymentIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = A97200000000000000000065; };
+		A972000000000000000000CA /* LedgerEntry.swift in Sources */ = {isa = PBXBuildFile; fileRef = A97200000000000000000066; };
+		A972000000000000000000CB /* LedgerStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A97200000000000000000067; };
+		A972000000000000000000CC /* DriveBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = A97200000000000000000068; };
+		A972000000000000000000CD /* LedgerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A97200000000000000000069; };
+		A972000000000000000000CE /* LedgerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9720000000000000000006A; };
+		A972000000000000000000CF /* EntryEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9720000000000000000006B; };
+		A972000000000000000000D0 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9720000000000000000006C; };
+		A972000000000000000000D1 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A9720000000000000000006D; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		A97200000000000000000064 /* TapTrailApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TapTrailApp.swift"; sourceTree = "<group>"; };
+		A97200000000000000000065 /* RecordPaymentIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RecordPaymentIntent.swift"; sourceTree = "<group>"; };
+		A97200000000000000000066 /* LedgerEntry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/LedgerEntry.swift"; sourceTree = "<group>"; };
+		A97200000000000000000067 /* LedgerStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/LedgerStore.swift"; sourceTree = "<group>"; };
+		A97200000000000000000068 /* DriveBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/DriveBackup.swift"; sourceTree = "<group>"; };
+		A97200000000000000000069 /* LedgerModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "UI/LedgerModel.swift"; sourceTree = "<group>"; };
+		A9720000000000000000006A /* LedgerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "UI/LedgerView.swift"; sourceTree = "<group>"; };
+		A9720000000000000000006B /* EntryEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "UI/EntryEditor.swift"; sourceTree = "<group>"; };
+		A9720000000000000000006C /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "UI/SettingsView.swift"; sourceTree = "<group>"; };
+		A9720000000000000000006D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Assets.xcassets"; sourceTree = "<group>"; };
+		A97200000000000000000004 /* TapTrail.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TapTrail.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		A97200000000000000000001 = {isa = PBXGroup; children = (A97200000000000000000002, A97200000000000000000003, ); sourceTree = "<group>"; };
+		A97200000000000000000002 /* TapTrail */ = {
+			isa = PBXGroup;
+			children = (
+				A97200000000000000000064 /* TapTrailApp.swift */,
+				A97200000000000000000065 /* RecordPaymentIntent.swift */,
+				A97200000000000000000066 /* Core/LedgerEntry.swift */,
+				A97200000000000000000067 /* Core/LedgerStore.swift */,
+				A97200000000000000000068 /* Core/DriveBackup.swift */,
+				A97200000000000000000069 /* UI/LedgerModel.swift */,
+				A9720000000000000000006A /* UI/LedgerView.swift */,
+				A9720000000000000000006B /* UI/EntryEditor.swift */,
+				A9720000000000000000006C /* UI/SettingsView.swift */,
+				A9720000000000000000006D /* Assets.xcassets */,
+			);
+			path = TapTrail;
+			sourceTree = "<group>";
+		};
+		A97200000000000000000003 /* Products */ = {isa = PBXGroup; children = (A97200000000000000000004, ); name = Products; sourceTree = "<group>"; };
+/* End PBXGroup section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A97200000000000000000005 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A972000000000000000000C8 /* TapTrailApp.swift */,
+				A972000000000000000000C9 /* RecordPaymentIntent.swift */,
+				A972000000000000000000CA /* LedgerEntry.swift */,
+				A972000000000000000000CB /* LedgerStore.swift */,
+				A972000000000000000000CC /* DriveBackup.swift */,
+				A972000000000000000000CD /* LedgerModel.swift */,
+				A972000000000000000000CE /* LedgerView.swift */,
+				A972000000000000000000CF /* EntryEditor.swift */,
+				A972000000000000000000D0 /* SettingsView.swift */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A97200000000000000000006 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A972000000000000000000D1, ); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A97200000000000000000007 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXNativeTarget section */
+		A97200000000000000000008 /* TapTrail */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A9720000000000000000000B;
+			buildPhases = (A97200000000000000000005, A97200000000000000000007, A97200000000000000000006, );
+			buildRules = ();
+			dependencies = ();
+			name = TapTrail;
+			productName = TapTrail;
+			productReference = A97200000000000000000004;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A97200000000000000000009 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {LastUpgradeCheck = 2600; };
+			buildConfigurationList = A9720000000000000000000A;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = ("zh-Hans", Base, );
+			mainGroup = A97200000000000000000001;
+			productRefGroup = A97200000000000000000003;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (A97200000000000000000008, );
+		};
+/* End PBXProject section */
+
+/* Begin XCBuildConfiguration section */
+		A9720000000000000000000C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		A9720000000000000000000D /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		A9720000000000000000000E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "滴账";
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", );
+				MARKETING_VERSION = 0.1.0;
+				OTHER_LDFLAGS = ("$(inherited)", "-lsqlite3", );
+				PRODUCT_BUNDLE_IDENTIFIER = app.taptrail.ledger;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		A9720000000000000000000F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "滴账";
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", );
+				MARKETING_VERSION = 0.1.0;
+				OTHER_LDFLAGS = ("$(inherited)", "-lsqlite3", );
+				PRODUCT_BUNDLE_IDENTIFIER = app.taptrail.ledger;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A9720000000000000000000A = {isa = XCConfigurationList; buildConfigurations = (A9720000000000000000000C, A9720000000000000000000D, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A9720000000000000000000B = {isa = XCConfigurationList; buildConfigurations = (A9720000000000000000000E, A9720000000000000000000F, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+/* End XCConfigurationList section */
+	};
+	rootObject = A97200000000000000000009 /* Project object */;
+}

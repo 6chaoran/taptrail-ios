@@ -1,0 +1,306 @@
+import Foundation
+import SQLite3
+
+struct LedgerStore: Sendable {
+    let url: URL
+    private static let applicationID: Int64 = 1_414_817_108
+    private static let schemaVersion: Int64 = 1
+    private static let columns = "id, date, card, merchant, amount, currency, location, transit, zero_confirmed, source, duplicate_review"
+
+    static func local() throws -> LedgerStore {
+        let directory = try FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+        ).appendingPathComponent("TapTrail", isDirectory: true)
+        #if os(iOS)
+        let attributes: [FileAttributeKey: Any] = [
+            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
+        ]
+        #else
+        let attributes: [FileAttributeKey: Any]? = nil
+        #endif
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: attributes)
+        return LedgerStore(url: directory.appendingPathComponent("Ledger.sqlite"))
+    }
+
+    func entries() throws -> [LedgerEntry] {
+        try readEntries(from: open())
+    }
+
+    /// Returns the inserted row, or the existing row when a shortcut retries the same request.
+    func capture(_ entry: LedgerEntry) throws -> LedgerEntry {
+        let db = try open()
+        return try db.transaction {
+            try insert(entry, into: db)
+            let query = try db.prepare("SELECT \(Self.columns) FROM ledger WHERE id = ?")
+            try query.bind(entry.id, at: 1)
+            guard try query.next() else { throw LedgerError.invalidRecord }
+            return try readEntry(from: query)
+        }
+    }
+
+    func update(_ entry: LedgerEntry) throws {
+        let db = try open()
+        let statement = try db.prepare("""
+            UPDATE ledger SET date = ?, card = ?, merchant = ?, amount = ?, currency = ?, location = ?,
+                transit = ?, zero_confirmed = ?, source = ?, duplicate_review = ? WHERE id = ?
+            """)
+        try bindFields(entry, to: statement, startingAt: 1)
+        try statement.bind(entry.id, at: 11)
+        try statement.execute()
+        guard db.changes == 1 else { throw LedgerError.invalidRecord }
+    }
+
+    func revision() throws -> Int64 {
+        try open().integer("SELECT revision FROM metadata WHERE id = 1")
+    }
+
+    /// Produces a standalone snapshot, including committed records that are still in the source WAL.
+    func snapshot(to destination: URL) throws {
+        let source = try open()
+        let target = try SQLiteConnection(url: destination, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_EXCLUSIVE)
+        guard let backup = sqlite3_backup_init(target.handle, "main", source.handle, "main") else {
+            throw target.error()
+        }
+        let step = sqlite3_backup_step(backup, -1)
+        let finish = sqlite3_backup_finish(backup)
+        guard step == SQLITE_DONE, finish == SQLITE_OK else { throw target.error() }
+        try target.execute("PRAGMA journal_mode = DELETE")
+    }
+
+    /// Imports missing IDs in one transaction. Existing entries, including manually reviewed fares, win.
+    func restore(from snapshot: URL) throws -> Int {
+        let source = try SQLiteConnection(url: snapshot, flags: SQLITE_OPEN_READONLY)
+        try source.execute("PRAGMA trusted_schema = OFF")
+        guard try source.integer("PRAGMA application_id") == Self.applicationID,
+              try source.integer("PRAGMA user_version") == Self.schemaVersion,
+              try source.string("PRAGMA quick_check") == "ok" else { throw LedgerError.invalidBackup }
+        let records = try readEntries(from: source)
+        let db = try open()
+        return try db.transaction {
+            var imported = 0
+            for entry in records {
+                imported += try insert(entry, into: db)
+            }
+            return imported
+        }
+    }
+
+    private func open() throws -> SQLiteConnection {
+        let db = try SQLiteConnection(url: url, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        let version = try db.integer("PRAGMA user_version")
+        if version == 0 {
+            try db.transaction {
+                let lockedVersion = try db.integer("PRAGMA user_version")
+                guard lockedVersion == 0 else { return }
+                try db.execute("""
+                    CREATE TABLE ledger (
+                        id TEXT PRIMARY KEY NOT NULL, date REAL NOT NULL, card TEXT, merchant TEXT,
+                        amount TEXT, currency TEXT, location TEXT, transit INTEGER NOT NULL CHECK(transit IN (0, 1)),
+                        zero_confirmed INTEGER NOT NULL CHECK(zero_confirmed IN (0, 1)),
+                        source TEXT NOT NULL CHECK(source IN ('shortcut', 'manual')),
+                        duplicate_review INTEGER NOT NULL CHECK(duplicate_review IN (0, 1, 2))
+                    );
+                    CREATE INDEX ledger_date ON ledger(date DESC, id);
+                    CREATE TABLE metadata (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL);
+                    INSERT INTO metadata VALUES (1, 0);
+                    CREATE TRIGGER ledger_insert AFTER INSERT ON ledger
+                    BEGIN UPDATE metadata SET revision = revision + 1 WHERE id = 1; END;
+                    CREATE TRIGGER ledger_update AFTER UPDATE ON ledger
+                    BEGIN UPDATE metadata SET revision = revision + 1 WHERE id = 1; END;
+                    PRAGMA application_id = \(Self.applicationID);
+                    PRAGMA user_version = \(Self.schemaVersion);
+                    """)
+            }
+        }
+        guard try db.integer("PRAGMA application_id") == Self.applicationID,
+              try db.integer("PRAGMA user_version") == Self.schemaVersion else { throw LedgerError.invalidBackup }
+        if try db.string("PRAGMA journal_mode") != "wal" {
+            try db.execute("PRAGMA journal_mode = WAL")
+        }
+        return db
+    }
+
+    @discardableResult
+    private func insert(_ entry: LedgerEntry, into db: SQLiteConnection) throws -> Int {
+        let statement = try db.prepare("""
+            INSERT INTO ledger (\(Self.columns)) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO NOTHING
+            """)
+        try statement.bind(entry.id, at: 1)
+        try bindFields(entry, to: statement, startingAt: 2)
+        try statement.execute()
+        return db.changes
+    }
+
+    private func bindFields(_ entry: LedgerEntry, to query: SQLiteStatement, startingAt index: Int32) throws {
+        try query.bind(entry.date.timeIntervalSince1970, at: index)
+        try query.bind(entry.card, at: index + 1)
+        try query.bind(entry.merchant, at: index + 2)
+        try query.bind(entry.amount.map(LedgerEntry.text(for:)), at: index + 3)
+        try query.bind(entry.currency, at: index + 4)
+        try query.bind(entry.location, at: index + 5)
+        try query.bind(entry.isTransit, at: index + 6)
+        try query.bind(entry.zeroConfirmed, at: index + 7)
+        try query.bind(entry.source.rawValue, at: index + 8)
+        try query.bind(entry.duplicateReview.rawValue, at: index + 9)
+    }
+
+    private func readEntries(from db: SQLiteConnection) throws -> [LedgerEntry] {
+        let query = try db.prepare("SELECT \(Self.columns) FROM ledger ORDER BY date DESC, id")
+        var entries: [LedgerEntry] = []
+        while try query.next() {
+            entries.append(try readEntry(from: query))
+        }
+        return entries
+    }
+
+    private func readEntry(from query: SQLiteStatement) throws -> LedgerEntry {
+        guard let id = query.text(at: 0), UUID(uuidString: id) != nil,
+              let source = query.text(at: 9).flatMap(LedgerEntry.Source.init(rawValue:)),
+              let reviewValue = Int32(exactly: query.integer(at: 10)),
+              let duplicateReview = LedgerEntry.DuplicateReview(rawValue: reviewValue) else {
+            throw LedgerError.invalidRecord
+        }
+        let rawAmount = query.text(at: 4)
+        let amount = rawAmount.flatMap { Decimal(string: $0, locale: Locale(identifier: "en_US_POSIX")) }
+        guard rawAmount == nil || amount != nil else { throw LedgerError.invalidRecord }
+        return LedgerEntry(
+            id: id, date: Date(timeIntervalSince1970: query.double(at: 1)),
+            card: query.text(at: 2), merchant: query.text(at: 3), amount: amount,
+            currency: query.text(at: 5), location: query.text(at: 6),
+            isTransit: query.integer(at: 7) == 1, zeroConfirmed: query.integer(at: 8) == 1,
+            source: source, duplicateReview: duplicateReview
+        )
+    }
+}
+
+enum LedgerError: LocalizedError {
+    case database(String)
+    case invalidBackup
+    case invalidRecord
+
+    var errorDescription: String? {
+        switch self {
+        case .database(let message): "SQLite 保存或读取失败：\(message)"
+        case .invalidBackup: "请选择由兼容版本的滴账生成的 SQLite 备份。"
+        case .invalidRecord: "有一笔记录无法读取或已经不存在。"
+        }
+    }
+}
+
+private final class SQLiteConnection {
+    let handle: OpaquePointer
+
+    init(url: URL, flags: Int32) throws {
+        var connection: OpaquePointer?
+        let result = sqlite3_open_v2(url.path, &connection, flags, nil)
+        guard result == SQLITE_OK, let connection else {
+            if let connection { sqlite3_close(connection) }
+            throw LedgerError.database(String(cString: sqlite3_errstr(result)))
+        }
+        handle = connection
+        sqlite3_busy_timeout(handle, 5_000)
+    }
+
+    deinit { sqlite3_close(handle) }
+
+    var changes: Int { Int(sqlite3_changes(handle)) }
+
+    func error() -> LedgerError {
+        LedgerError.database(String(cString: sqlite3_errmsg(handle)))
+    }
+
+    func execute(_ sql: String) throws {
+        guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else { throw error() }
+    }
+
+    func prepare(_ sql: String) throws -> SQLiteStatement {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw error()
+        }
+        return SQLiteStatement(handle: statement, connection: self)
+    }
+
+    func integer(_ sql: String) throws -> Int64 {
+        let statement = try prepare(sql)
+        guard try statement.next() else { throw error() }
+        return statement.integer(at: 0)
+    }
+
+    func string(_ sql: String) throws -> String? {
+        let statement = try prepare(sql)
+        return try statement.next() ? statement.text(at: 0) : nil
+    }
+
+    func transaction<T>(_ body: () throws -> T) throws -> T {
+        try execute("BEGIN IMMEDIATE")
+        do {
+            let result = try body()
+            try execute("COMMIT")
+            return result
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+}
+
+private final class SQLiteStatement {
+    let handle: OpaquePointer
+    private let connection: SQLiteConnection
+    private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+    init(handle: OpaquePointer, connection: SQLiteConnection) {
+        self.handle = handle
+        self.connection = connection
+    }
+
+    deinit { sqlite3_finalize(handle) }
+
+    func bind(_ value: String?, at index: Int32) throws {
+        if let value {
+            let bytes = value.utf8CString
+            guard let count = Int32(exactly: bytes.count - 1) else { throw LedgerError.invalidRecord }
+            let result = bytes.withUnsafeBufferPointer {
+                sqlite3_bind_text(handle, index, $0.baseAddress, count, Self.transient)
+            }
+            guard result == SQLITE_OK else { throw connection.error() }
+        } else {
+            guard sqlite3_bind_null(handle, index) == SQLITE_OK else { throw connection.error() }
+        }
+    }
+
+    func bind(_ value: Double, at index: Int32) throws {
+        guard sqlite3_bind_double(handle, index, value) == SQLITE_OK else { throw connection.error() }
+    }
+
+    func bind(_ value: Bool, at index: Int32) throws {
+        try bind(Int32(value ? 1 : 0), at: index)
+    }
+
+    func bind(_ value: Int32, at index: Int32) throws {
+        guard sqlite3_bind_int(handle, index, value) == SQLITE_OK else { throw connection.error() }
+    }
+
+    func integer(at index: Int32) -> Int64 { sqlite3_column_int64(handle, index) }
+    func double(at index: Int32) -> Double { sqlite3_column_double(handle, index) }
+
+    func text(at index: Int32) -> String? {
+        guard let text = sqlite3_column_text(handle, index) else { return nil }
+        let bytes = UnsafeBufferPointer(start: text, count: Int(sqlite3_column_bytes(handle, index)))
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    func next() throws -> Bool {
+        switch sqlite3_step(handle) {
+        case SQLITE_ROW: true
+        case SQLITE_DONE: false
+        default: throw connection.error()
+        }
+    }
+
+    func execute() throws {
+        guard try !next() else { throw connection.error() }
+    }
+}

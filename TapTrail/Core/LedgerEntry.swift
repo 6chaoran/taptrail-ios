@@ -1,0 +1,175 @@
+import Foundation
+
+struct LedgerEntry: Identifiable, Equatable, Sendable {
+    let id: String
+    let date: Date
+    let card: String?
+    let merchant: String?
+    let amount: Decimal?
+    let currency: String?
+    let location: String?
+    let isTransit: Bool
+    let zeroConfirmed: Bool
+    let source: Source
+    let duplicateReview: DuplicateReview
+
+    enum Source: String, Sendable {
+        case shortcut, manual
+    }
+
+    enum DuplicateReview: Int32, CaseIterable, Sendable {
+        case unreviewed, keep, exclude
+
+        var title: String {
+            switch self {
+            case .unreviewed: "待确认"
+            case .keep: "保留这笔"
+            case .exclude: "标为重复"
+            }
+        }
+    }
+
+    enum Status: String, CaseIterable, Sendable {
+        case posted, transitPending, needsAmount, needsCurrency, needsZeroConfirmation, excludedDuplicate
+
+        var title: String {
+            switch self {
+            case .posted: "已记账"
+            case .transitPending: "交通待结算"
+            case .needsAmount: "待补金额"
+            case .needsCurrency: "待确认币种"
+            case .needsZeroConfirmation: "待确认零元"
+            case .excludedDuplicate: "已标为重复"
+            }
+        }
+    }
+
+    var status: Status {
+        if duplicateReview == .exclude { return .excludedDuplicate }
+        if isTransit && (amount == nil || (amount == .zero && !zeroConfirmed)) {
+            return .transitPending
+        }
+        guard let amount else { return .needsAmount }
+        guard currency != nil else { return .needsCurrency }
+        return amount == .zero && !zeroConfirmed ? .needsZeroConfirmation : .posted
+    }
+
+    init(
+        id: String = UUID().uuidString,
+        date: Date = .now,
+        card: String?,
+        merchant: String?,
+        amount: Decimal?,
+        currency: String?,
+        location: String?,
+        isTransit: Bool,
+        zeroConfirmed: Bool = false,
+        source: Source,
+        duplicateReview: DuplicateReview = .unreviewed
+    ) {
+        self.id = id
+        self.date = date
+        self.card = Self.clean(card)
+        self.merchant = Self.clean(merchant)
+        self.amount = amount
+        self.currency = Self.currencyCode(currency)
+        self.location = Self.clean(location)
+        self.isTransit = isTransit
+        self.zeroConfirmed = amount == .zero && zeroConfirmed
+        self.source = source
+        self.duplicateReview = duplicateReview
+    }
+
+    static func suspectedDuplicates(in entries: [LedgerEntry]) -> Set<String> {
+        struct Payment: Hashable {
+            let merchant: String
+            let card: String
+            let amount: Decimal
+            let currency: String
+        }
+
+        var previous: [Payment: LedgerEntry] = [:]
+        var suspected: Set<String> = []
+        for entry in entries.sorted(by: { $0.date < $1.date }) {
+            guard entry.source == .shortcut, !entry.isTransit, entry.status == .posted,
+                  entry.duplicateReview == .unreviewed, let merchant = entry.merchant,
+                  let card = entry.card, let amount = entry.amount, let currency = entry.currency else { continue }
+            let payment = Payment(merchant: merchant.lowercased(), card: card.lowercased(),
+                                  amount: amount, currency: currency)
+            if let match = previous[payment], entry.date.timeIntervalSince(match.date) <= 90 {
+                suspected.insert(match.id)
+                suspected.insert(entry.id)
+            }
+            previous[payment] = entry
+        }
+        return suspected
+    }
+
+    static func clean(_ value: String?) -> String? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty else { return nil }
+        return value
+    }
+
+    static func currencyCode(_ value: String?) -> String? {
+        guard let code = clean(value)?.uppercased(),
+              Locale.Currency.isoCurrencies.contains(where: { $0.identifier == code }) else { return nil }
+        return code
+    }
+
+    static func looksLikeTransit(_ merchant: String?) -> Bool {
+        guard let merchant = clean(merchant) else { return false }
+        return merchant.range(
+            of: #"\b(?:mrt|simply\s*go|transit\s*link|bus/mrt)\b"#,
+            options: [.caseInsensitive, .regularExpression]
+        ) != nil
+    }
+
+    static func parseAmount(_ input: String, locale: Locale) -> Decimal? {
+        guard let clean = clean(input) else { return nil }
+        let separator = locale.decimalSeparator ?? "."
+        let normalized = clean.replacingOccurrences(of: separator, with: ".")
+        guard normalized.range(of: #"^[+-]?(?:[0-9]{1,18}(?:\.[0-9]{1,8})?|\.[0-9]{1,8})$"#,
+                               options: .regularExpression) != nil else { return nil }
+        return Decimal(string: normalized, locale: Locale(identifier: "en_US_POSIX"))
+    }
+
+    static func text(for amount: Decimal) -> String {
+        NSDecimalNumber(decimal: amount).stringValue
+    }
+}
+
+enum LedgerSettings {
+    static let currencyKey = "defaultLedgerCurrency"
+    static let initialCurrency = "SGD"
+
+    static var currency: String {
+        LedgerEntry.currencyCode(UserDefaults.standard.string(forKey: currencyKey)) ?? initialCurrency
+    }
+}
+
+enum LedgerCSV {
+    static func export(_ entries: [LedgerEntry]) -> String {
+        let header = ["日期时间 (UTC)", "卡片", "商户", "金额", "币种", "地点", "状态", "交通", "来源", "记录 ID"]
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let records = entries.map { entry in
+            [
+                formatter.string(from: entry.date), safeText(entry.card), safeText(entry.merchant),
+                entry.amount.map(LedgerEntry.text(for:)) ?? "", entry.currency ?? "",
+                safeText(entry.location), entry.status.title, entry.isTransit ? "是" : "否",
+                entry.source == .shortcut ? "快捷指令" : "手动", entry.id
+            ]
+        }
+        return ([header] + records).map { row in
+            row.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }.joined(separator: ",")
+        }.joined(separator: "\r\n") + "\r\n"
+    }
+
+    private static func safeText(_ value: String?) -> String {
+        guard let value else { return "" }
+        let first = value.trimmingCharacters(in: .whitespacesAndNewlines).first
+        guard let first, "=+-@".contains(first) else { return value }
+        return "'" + value
+    }
+}

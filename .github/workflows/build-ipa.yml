@@ -1,0 +1,31 @@
+name: Build iPhone IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Check out TapTrail
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show Xcode version
+        run: xcodebuild -version
+      - name: Run ledger checks
+        run: ./Tools/check-ledger.sh
+      - name: Build unsigned IPA
+        run: ./Tools/build-ipa.sh
+      - name: Upload IPA
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: TapTrail-IPA
+          path: dist/TapTrail.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

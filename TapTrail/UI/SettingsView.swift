@@ -1,0 +1,149 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct SettingsView: View {
+    let model: LedgerModel
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage(LedgerSettings.currencyKey) private var currency = LedgerSettings.initialCurrency
+    @State private var currencyDraft = LedgerSettings.currency
+    @State private var showingImporter = false
+    @State private var pick: Pick = .folder
+    @State private var showingExporter = false
+    @State private var csv = CSVDocument()
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("币种代码", text: $currencyDraft)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .onSubmit(saveCurrency)
+                    if let code = LedgerEntry.currencyCode(currencyDraft), code != currency {
+                        Button("设为 \(code)") { saveCurrency() }
+                    }
+                } header: {
+                    Text("默认币种")
+                } footer: {
+                    Text("当前为 \(currency)。快捷指令未提供币种时使用此设置。")
+                }
+                Section {
+                    Button {
+                        pick = .folder
+                        showingImporter = true
+                    } label: {
+                        Label(model.folderName == nil ? "选择 iCloud Drive 文件夹" : "更换备份文件夹",
+                              systemImage: "folder")
+                    }
+                    .disabled(model.backupBusy)
+                    if let folder = model.folderName {
+                        LabeledContent("备份位置", value: folder)
+                        if let date = model.lastBackup {
+                            LabeledContent("最近写入备份", value: date.formatted(date: .abbreviated, time: .shortened))
+                        }
+                        Button {
+                            Task { await model.backup(force: true) }
+                        } label: {
+                            Label("立即备份", systemImage: "icloud.and.arrow.up")
+                        }
+                        .disabled(model.backupBusy || model.entries.isEmpty)
+                    }
+                    if let error = model.backupError {
+                        Text(error).font(.footnote).foregroundStyle(TapPalette.amber)
+                    }
+                    Button {
+                        pick = .restore
+                        showingImporter = true
+                    } label: {
+                        Label("从 SQLite 备份恢复", systemImage: "icloud.and.arrow.down")
+                    }
+                    .disabled(model.backupBusy)
+                } header: {
+                    Text("iCloud Drive")
+                } footer: {
+                    Text("在「文件」里选择 iCloud Drive 中的文件夹。打开滴账时会检查并备份新增或修改的记录。换机时选择备份文件，已有记录会保留。")
+                }
+                Section("快捷指令") {
+                    LabeledContent("最近一次收到动作", value: formatted(model.lastAttempt))
+                    LabeledContent("最近一次保存", value: formatted(model.lastCapture))
+                    if let error = model.lastCaptureError {
+                        Text(error).font(.footnote).foregroundStyle(TapPalette.amber)
+                    }
+                }
+                Section {
+                    Button {
+                        csv = CSVDocument(text: LedgerCSV.export(model.entries))
+                        showingExporter = true
+                    } label: {
+                        Label("导出 CSV", systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(model.entries.isEmpty)
+                }
+            }
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+            }
+        }
+        .fileImporter(isPresented: $showingImporter, allowedContentTypes: pick == .folder ? [.folder] : [.data]) { result in
+            let action = pick
+            Task {
+                do {
+                    let url = try result.get()
+                    switch action {
+                    case .folder: await model.chooseFolder(url)
+                    case .restore: await model.restore(url)
+                    }
+                } catch {
+                    model.errorMessage = error.localizedDescription
+                }
+            }
+        }
+        .fileExporter(isPresented: $showingExporter, document: csv, contentType: .commaSeparatedText,
+                      defaultFilename: "TapTrail") { result in
+            if case .failure(let error) = result { model.errorMessage = error.localizedDescription }
+        }
+        .alert(model.errorMessage == nil ? "恢复完成" : "操作失败", isPresented: Binding(
+            get: { model.errorMessage != nil || model.restoreMessage != nil },
+            set: { if !$0 { model.errorMessage = nil; model.restoreMessage = nil } }
+        )) {
+            Button("好", role: .cancel) {
+                model.errorMessage = nil
+                model.restoreMessage = nil
+            }
+        } message: {
+            Text(model.errorMessage ?? model.restoreMessage ?? "")
+        }
+    }
+
+    private func formatted(_ date: Date?) -> String {
+        date?.formatted(date: .abbreviated, time: .shortened) ?? "无"
+    }
+
+    private func saveCurrency() {
+        if let code = LedgerEntry.currencyCode(currencyDraft) {
+            currency = code
+            currencyDraft = code
+        }
+    }
+}
+
+private enum Pick { case folder, restore }
+
+private struct CSVDocument: FileDocument {
+    static let readableContentTypes: [UTType] = [.commaSeparatedText]
+    var text = ""
+
+    init(text: String = "") { self.text = text }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents,
+              let text = String(data: data, encoding: .utf8) else { throw CocoaError(.fileReadCorruptFile) }
+        self.text = text
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: Data(("\u{FEFF}" + text).utf8))
+    }
+}

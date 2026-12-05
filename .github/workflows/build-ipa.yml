@@ -56,9 +56,28 @@ jobs:
           set -euo pipefail
           ipa=dist/TapTrail.ipa
           unzip -tq "$ipa"
+
+          # SideStore uses the filename stem as the expected bundle ID for a remote IPA.
+          bundle_id="$(python3 - "$ipa" <<'PY'
+          import plistlib
+          import re
+          import sys
+          import zipfile
+
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              info = plistlib.loads(archive.read("Payload/TapTrail.app/Info.plist"))
+          identifier = info["CFBundleIdentifier"]
+          if not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*", identifier):
+              raise SystemExit(f"Invalid bundle identifier: {identifier}")
+          print(identifier)
+          PY
+          )"
+          asset="$bundle_id.ipa"
+          mv "$ipa" "dist/$asset"
+
           tag="taptrail-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          gh release create "$tag" "$ipa" --target "$GITHUB_SHA" \
+          gh release create "$tag" "dist/$asset" --target "$GITHUB_SHA" \
             --title "TapTrail · Build $GITHUB_RUN_ID" --prerelease --latest=false \
             --notes "滴账 IPA 测试包，需要通过侧载工具签名。[GitHub Actions 构建]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
-          printf '[TapTrail.ipa](%s/%s/releases/download/%s/TapTrail.ipa)\n' \
-            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$tag" >> "$GITHUB_STEP_SUMMARY"
+          printf '[滴账 IPA 下载](%s/%s/releases/download/%s/%s)\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$tag" "$asset" >> "$GITHUB_STEP_SUMMARY"

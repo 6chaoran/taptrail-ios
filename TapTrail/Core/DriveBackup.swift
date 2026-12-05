@@ -64,7 +64,7 @@ actor DriveBackup {
         return saved
     }
 
-    func restore(from file: URL) throws -> Int {
+    func restore(from file: URL) throws -> LedgerStore.RestoreResult {
         guard file.startAccessingSecurityScopedResource() else { throw BackupError.access }
         defer { file.stopAccessingSecurityScopedResource() }
         let scratch = try makeScratchDirectory()

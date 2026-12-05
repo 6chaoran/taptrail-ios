@@ -12,9 +12,28 @@ struct LedgerEntry: Identifiable, Equatable, Sendable {
     let zeroConfirmed: Bool
     let source: Source
     let duplicateReview: DuplicateReview
+    let category: Category
 
     enum Source: String, Sendable {
         case shortcut, manual
+    }
+
+    enum Category: String, CaseIterable, Sendable {
+        case uncategorized, food, transport, groceries, shopping, entertainment, bills, travel, other
+
+        var title: String {
+            switch self {
+            case .uncategorized: "未分类"
+            case .food: "餐饮"
+            case .transport: "交通"
+            case .groceries: "超市与日用"
+            case .shopping: "购物"
+            case .entertainment: "娱乐"
+            case .bills: "账单与订阅"
+            case .travel: "旅行"
+            case .other: "其他"
+            }
+        }
     }
 
     enum DuplicateReview: Int32, CaseIterable, Sendable {
@@ -65,7 +84,8 @@ struct LedgerEntry: Identifiable, Equatable, Sendable {
         isTransit: Bool,
         zeroConfirmed: Bool = false,
         source: Source,
-        duplicateReview: DuplicateReview = .unreviewed
+        duplicateReview: DuplicateReview = .unreviewed,
+        category: Category? = nil
     ) {
         self.id = id
         self.date = date
@@ -78,6 +98,7 @@ struct LedgerEntry: Identifiable, Equatable, Sendable {
         self.zeroConfirmed = amount == .zero && zeroConfirmed
         self.source = source
         self.duplicateReview = duplicateReview
+        self.category = category ?? (isTransit ? .transport : .uncategorized)
     }
 
     static func suspectedDuplicates(in entries: [LedgerEntry]) -> Set<String> {
@@ -149,16 +170,24 @@ enum LedgerSettings {
 }
 
 enum LedgerCSV {
-    static func export(_ entries: [LedgerEntry]) -> String {
-        let header = ["日期时间 (UTC)", "卡片", "商户", "金额", "币种", "地点", "状态", "交通", "来源", "记录 ID"]
+    static func export(_ entries: [LedgerEntry], timeZone: TimeZone = .autoupdatingCurrent) -> String {
+        let header = [
+            "日期时间 (UTC)", "卡片", "商户", "金额", "币种", "地点", "状态", "交通", "来源", "记录 ID",
+            "类别", "账本时间（含时区偏移）"
+        ]
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        formatter.timeZone = .gmt
+        let localFormatter = ISO8601DateFormatter()
+        localFormatter.formatOptions = formatter.formatOptions
+        localFormatter.timeZone = timeZone
         let records = entries.map { entry in
             [
                 formatter.string(from: entry.date), safeText(entry.card), safeText(entry.merchant),
                 entry.amount.map(LedgerEntry.text(for:)) ?? "", entry.currency ?? "",
                 safeText(entry.location), entry.status.title, entry.isTransit ? "是" : "否",
-                entry.source == .shortcut ? "快捷指令" : "手动", entry.id
+                entry.source == .shortcut ? "快捷指令" : "手动", entry.id,
+                entry.category.title, localFormatter.string(from: entry.date)
             ]
         }
         return ([header] + records).map { row in

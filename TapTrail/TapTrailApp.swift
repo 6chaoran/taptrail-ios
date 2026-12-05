@@ -3,10 +3,13 @@ import SwiftUI
 @main
 struct TapTrailApp: App {
     @State private var model = LedgerModel()
+    @AppStorage(LedgerTimeZone.settingsKey) private var timeZone = LedgerTimeZone.system
 
     var body: some Scene {
         WindowGroup {
             LedgerView(model: model)
+                .environment(\.calendar, timeZone.calendar)
+                .environment(\.timeZone, timeZone.timeZone)
                 .preferredColorScheme(.dark)
                 .tint(TapPalette.mint)
         }

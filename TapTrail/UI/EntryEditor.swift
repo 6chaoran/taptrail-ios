@@ -4,8 +4,10 @@ struct EntryEditor: View {
     let entry: LedgerEntry?
     let suspectedDuplicate: Bool
     let save: (LedgerEntry) async throws -> Void
+    let delete: (String) async throws -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
+    @Environment(\.timeZone) private var timeZone
     @State private var date: Date
     @State private var merchant: String
     @State private var card: String
@@ -15,13 +17,21 @@ struct EntryEditor: View {
     @State private var transit: Bool
     @State private var confirmZero: Bool
     @State private var duplicateReview: LedgerEntry.DuplicateReview
+    @State private var category: LedgerEntry.Category
     @State private var isSaving = false
+    @State private var confirmingDeletion = false
     @State private var errorMessage: String?
 
-    init(entry: LedgerEntry?, suspectedDuplicate: Bool, save: @escaping (LedgerEntry) async throws -> Void) {
+    init(
+        entry: LedgerEntry?,
+        suspectedDuplicate: Bool,
+        save: @escaping (LedgerEntry) async throws -> Void,
+        delete: @escaping (String) async throws -> Void
+    ) {
         self.entry = entry
         self.suspectedDuplicate = suspectedDuplicate
         self.save = save
+        self.delete = delete
         _date = State(initialValue: entry?.date ?? .now)
         _merchant = State(initialValue: entry?.merchant ?? "")
         _card = State(initialValue: entry?.card ?? "")
@@ -31,6 +41,7 @@ struct EntryEditor: View {
         _transit = State(initialValue: entry?.isTransit ?? false)
         _confirmZero = State(initialValue: entry?.zeroConfirmed ?? false)
         _duplicateReview = State(initialValue: entry?.duplicateReview ?? .unreviewed)
+        _category = State(initialValue: entry?.category ?? .uncategorized)
     }
 
     private var parsedAmount: Decimal? {
@@ -48,9 +59,15 @@ struct EntryEditor: View {
             Form {
                 Section("交易详情") {
                     DatePicker("日期时间", selection: $date)
+                    LabeledContent("账本时区", value: LedgerTimeZone.offsetLabel(for: date, in: timeZone))
                     TextField("商户", text: $merchant)
                     TextField("卡片别名", text: $card)
                     TextField("地点", text: $location)
+                    Picker("消费类别", selection: $category) {
+                        ForEach(LedgerEntry.Category.allCases, id: \.self) { category in
+                            Text(category.title).tag(category)
+                        }
+                    }
                 }
                 Section {
                     TextField("金额（可留空）", text: $amount)
@@ -84,6 +101,19 @@ struct EntryEditor: View {
                         Text("标为重复的记录会保留在账本中，并从月度合计扣除。")
                     }
                 }
+                if entry != nil {
+                    Section {
+                        Button(role: .destructive) {
+                            confirmingDeletion = true
+                        } label: {
+                            Label("删除记录", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+            .disabled(isSaving)
+            .onChange(of: transit) { _, isTransit in
+                if isTransit, category == .uncategorized { category = .transport }
             }
             .navigationTitle(entry == nil ? "手动记一笔" : "交易详情")
             .navigationBarTitleDisplayMode(.inline)
@@ -96,11 +126,17 @@ struct EntryEditor: View {
                         .disabled(!valid || isSaving)
                 }
             }
-            .alert("保存失败", isPresented: Binding(
+            .alert("操作失败", isPresented: Binding(
                 get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
             )) {
                 Button("好", role: .cancel) { errorMessage = nil }
             } message: { Text(errorMessage ?? "") }
+            .confirmationDialog("删除这笔记录？", isPresented: $confirmingDeletion, titleVisibility: .visible) {
+                Button("删除记录", role: .destructive) { Task { await deleteEntry() } }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("删除后，这笔消费会从交易列表和消费汇总中移除。")
+            }
         }
         .interactiveDismissDisabled(isSaving)
     }
@@ -112,10 +148,23 @@ struct EntryEditor: View {
         let updated = LedgerEntry(
             id: entry?.id ?? UUID().uuidString, date: date, card: card, merchant: merchant,
             amount: parsedAmount, currency: currency, location: location, isTransit: transit,
-            zeroConfirmed: confirmZero, source: entry?.source ?? .manual, duplicateReview: duplicateReview
+            zeroConfirmed: confirmZero, source: entry?.source ?? .manual, duplicateReview: duplicateReview,
+            category: category
         )
         do {
             try await save(updated)
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func deleteEntry() async {
+        guard let entry, !isSaving else { return }
+        isSaving = true
+        defer { isSaving = false }
+        do {
+            try await delete(entry.id)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

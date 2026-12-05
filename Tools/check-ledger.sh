@@ -6,6 +6,6 @@ stage="$(mktemp -d "${TMPDIR:-/tmp}/taptrail-checks.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 
 "${SWIFTC:-swiftc}" -swift-version 5 "$@" \
-    "$root/TapTrail/Core/LedgerEntry.swift" "$root/TapTrail/Core/LedgerStore.swift" \
+    "$root/TapTrail/Core/LedgerEntry.swift" "$root/TapTrail/Core/LedgerStore.swift" "$root/TapTrail/Core/SpendingSummary.swift" \
     "$root/Tools/LedgerChecks.swift" -o "$stage/ledger-checks"
 "$stage/ledger-checks"

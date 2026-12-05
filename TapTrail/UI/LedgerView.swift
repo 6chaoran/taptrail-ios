@@ -3,6 +3,7 @@ import SwiftUI
 struct LedgerView: View {
     let model: LedgerModel
     @Environment(\.scenePhase) private var phase
+    @Environment(\.calendar) private var calendar
     @State private var showingSettings = false
     @State private var editor: EditorRoute?
     @State private var filter = LedgerFilter.all
@@ -18,24 +19,21 @@ struct LedgerView: View {
         }
     }
 
-    private var monthTotals: [(currency: String, amount: Decimal)] {
-        let entries = model.entries.filter {
-            $0.status == .posted && Calendar.current.isDate($0.date, equalTo: .now, toGranularity: .month)
-        }
-        var totals: [String: Decimal] = [:]
-        for entry in entries {
-            if let currency = entry.currency, let amount = entry.amount {
-                totals[currency, default: .zero] += amount
-            }
-        }
-        return totals.sorted(by: { $0.key < $1.key }).map { ($0.key, $0.value) }
+    private var monthTotals: [SpendingSummary.Total] {
+        SpendingSummary(entries: model.entries, interval: calendar.dateInterval(of: .month, for: .now)).totals
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 23) {
-                    summary
+                    NavigationLink {
+                        SpendingSummaryView(model: model)
+                    } label: {
+                        summary
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("打开消费汇总")
                     Picker("交易筛选", selection: $filter) {
                         Text("全部").tag(LedgerFilter.all)
                         Text("待处理（\(pendingEntries.count)）").tag(LedgerFilter.pending)
@@ -73,6 +71,8 @@ struct LedgerView: View {
         .sheet(item: $editor) { route in
             EntryEditor(entry: route.entry, suspectedDuplicate: model.suspectedIDs.contains(route.id)) { entry in
                 try await model.save(entry, editing: route.entry != nil)
+            } delete: { id in
+                try await model.delete(id: id)
             }
         }
         .alert("操作失败", isPresented: Binding(
@@ -86,22 +86,27 @@ struct LedgerView: View {
     }
 
     private var summary: some View {
-        VStack(alignment: .leading, spacing: 13) {
+        let totals = monthTotals
+        return VStack(alignment: .leading, spacing: 13) {
             HStack {
                 Label("本月已入账", systemImage: "wave.3.right")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(TapPalette.mint)
                 Spacer(minLength: 8)
-                Text(Date.now, format: .dateTime.year().month())
+                Text(Date.now, format: .dateTime.year().month().using(calendar))
                     .font(.footnote)
                     .foregroundStyle(TapPalette.faded)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(TapPalette.faded)
+                    .accessibilityHidden(true)
             }
-            if monthTotals.isEmpty {
+            if totals.isEmpty {
                 Text("暂无入账")
                     .font(.title2.weight(.semibold))
                     .padding(.vertical, 8)
             } else {
-                ForEach(monthTotals, id: \.currency) { total in
+                ForEach(totals) { total in
                     ViewThatFits(in: .horizontal) {
                         HStack(alignment: .firstTextBaseline, spacing: 12) {
                             totalAmount(total)
@@ -124,7 +129,7 @@ struct LedgerView: View {
         )
     }
 
-    private func totalAmount(_ total: (currency: String, amount: Decimal)) -> some View {
+    private func totalAmount(_ total: SpendingSummary.Total) -> some View {
         Text(total.amount.formatted(.currency(code: total.currency)))
             .font(.system(.largeTitle, design: .rounded, weight: .semibold))
             .monospacedDigit()
@@ -188,10 +193,11 @@ struct LedgerView: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(entry.merchant ?? "未知商户")
                 .font(.subheadline.weight(.semibold))
-            Text(entry.date, format: .dateTime.month(.abbreviated).day().hour().minute())
+            Text(entry.date, format: .dateTime.month(.abbreviated).day().hour().minute().using(calendar))
                 .font(.caption)
                 .foregroundStyle(TapPalette.faded)
-            if let details = [entry.card, entry.location].compactMap({ $0 }).joined(separator: " · ").nilIfEmpty {
+            let category = entry.category == .uncategorized ? nil : entry.category.title
+            if let details = [entry.card, category, entry.location].compactMap({ $0 }).joined(separator: " · ").nilIfEmpty {
                 Text(details).font(.caption).foregroundStyle(TapPalette.faded)
             }
         }

@@ -4,7 +4,9 @@ import UniformTypeIdentifiers
 struct SettingsView: View {
     let model: LedgerModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.calendar) private var calendar
     @AppStorage(LedgerSettings.currencyKey) private var currency = LedgerSettings.initialCurrency
+    @AppStorage(LedgerTimeZone.settingsKey) private var timeZone = LedgerTimeZone.system
     @State private var currencyDraft = LedgerSettings.currency
     @State private var showingImporter = false
     @State private var pick: Pick = .folder
@@ -28,6 +30,16 @@ struct SettingsView: View {
                     Text("当前为 \(currency)。快捷指令未提供币种时使用此设置。")
                 }
                 Section {
+                    Picker("账本时区", selection: $timeZone) {
+                        ForEach(LedgerTimeZone.allCases, id: \.self) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    LabeledContent("当前时差", value: LedgerTimeZone.offsetLabel(for: .now, in: timeZone.timeZone))
+                } footer: {
+                    Text("交易显示、日期编辑、消费汇总和 CSV 的账本时间会使用这个时区。")
+                }
+                Section {
                     Button {
                         pick = .folder
                         showingImporter = true
@@ -39,14 +51,14 @@ struct SettingsView: View {
                     if let folder = model.folderName {
                         LabeledContent("备份位置", value: folder)
                         if let date = model.lastBackup {
-                            LabeledContent("最近写入备份", value: date.formatted(date: .abbreviated, time: .shortened))
+                            LabeledContent("最近写入备份", value: formatted(date))
                         }
                         Button {
                             Task { await model.backup(force: true) }
                         } label: {
                             Label("立即备份", systemImage: "icloud.and.arrow.up")
                         }
-                        .disabled(model.backupBusy || model.entries.isEmpty)
+                        .disabled(model.backupBusy)
                     }
                     if let error = model.backupError {
                         Text(error).font(.footnote).foregroundStyle(TapPalette.amber)
@@ -61,7 +73,7 @@ struct SettingsView: View {
                 } header: {
                     Text("iCloud Drive")
                 } footer: {
-                    Text("在「文件」里选择 iCloud Drive 中的文件夹。打开滴账时会检查并备份新增或修改的记录。换机时选择备份文件，已有记录会保留。")
+                    Text("在「文件」里选择 iCloud Drive 中的文件夹。备份包含消费记录和删除状态。换机时请选择最新的备份文件。")
                 }
                 Section("快捷指令") {
                     LabeledContent("最近一次收到动作", value: formatted(model.lastAttempt))
@@ -72,7 +84,7 @@ struct SettingsView: View {
                 }
                 Section {
                     Button {
-                        csv = CSVDocument(text: LedgerCSV.export(model.entries))
+                        csv = CSVDocument(text: LedgerCSV.export(model.entries, timeZone: timeZone.timeZone))
                         showingExporter = true
                     } label: {
                         Label("导出 CSV", systemImage: "square.and.arrow.up")
@@ -118,7 +130,7 @@ struct SettingsView: View {
     }
 
     private func formatted(_ date: Date?) -> String {
-        date?.formatted(date: .abbreviated, time: .shortened) ?? "无"
+        date?.formatted(.dateTime.year().month(.abbreviated).day().hour().minute().using(calendar)) ?? "无"
     }
 
     private func saveCurrency() {

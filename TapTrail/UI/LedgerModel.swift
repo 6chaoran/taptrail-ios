@@ -5,6 +5,7 @@ import Observation
 final class LedgerModel {
     private let drive = DriveBackup()
     private var readGeneration = 0
+    private var backupRequested = false
     private(set) var entries: [LedgerEntry] = []
     private(set) var suspectedIDs: Set<String> = []
     private(set) var folderName: String?
@@ -38,6 +39,12 @@ final class LedgerModel {
         Task { await backup() }
     }
 
+    func delete(id: String) async throws {
+        try await Task.detached { try LedgerStore.local().delete(id: id) }.value
+        await reloadEntries()
+        Task { await backup() }
+    }
+
     func chooseFolder(_ folder: URL) async {
         do {
             try await drive.selectFolder(folder)
@@ -50,21 +57,33 @@ final class LedgerModel {
     }
 
     func backup(force: Bool = false) async {
-        guard !backupBusy else { return }
+        guard !backupBusy else {
+            backupRequested = true
+            return
+        }
         backupBusy = true
         defer { backupBusy = false }
-        do {
-            lastBackup = try await drive.writeIfNeeded(force: force)
-            backupError = nil
-        } catch {
-            backupError = error.localizedDescription
-        }
+        var forceWrite = force
+        repeat {
+            backupRequested = false
+            do {
+                lastBackup = try await drive.writeIfNeeded(force: forceWrite)
+                backupError = nil
+            } catch {
+                backupError = error.localizedDescription
+            }
+            forceWrite = false
+        } while backupRequested
     }
 
     func restore(_ url: URL) async {
         do {
-            let count = try await drive.restore(from: url)
-            restoreMessage = count == 0 ? "这个备份没有需要补入的记录。" : "恢复了 \(count) 笔记录。"
+            let result = try await drive.restore(from: url)
+            if result.removed > 0 {
+                restoreMessage = "恢复了 \(result.inserted) 笔记录，同步移除了 \(result.removed) 笔已删除记录。"
+            } else {
+                restoreMessage = result.inserted == 0 ? "账本已包含此备份中的记录。" : "恢复了 \(result.inserted) 笔记录。"
+            }
             await refresh()
         } catch {
             errorMessage = error.localizedDescription

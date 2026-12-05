@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 @main
 enum LedgerChecks {
@@ -10,7 +11,7 @@ enum LedgerChecks {
         let store = LedgerStore(url: root.appendingPathComponent("source.sqlite"))
         let zeroFare = entry(merchant: "BUS/MRT", amount: .zero, transit: true)
         let blankFare = entry(merchant: "SimplyGo", amount: nil, transit: true)
-        let coffee = entry(merchant: "Cafe, \"Daily\"", amount: Decimal(string: "12.35"))
+        let coffee = entry(merchant: "Cafe, \"Daily\"", amount: Decimal(string: "12.35"), category: .food)
 
         try require(LedgerEntry.looksLikeTransit("TL SimplyGo"), "Recognize the transit merchant")
         try require(!LedgerEntry.looksLikeTransit("Martin's Cafe"), "Ordinary merchant stays ordinary")
@@ -41,8 +42,8 @@ enum LedgerChecks {
                                   currency: "SGD", location: zeroFare.location, isTransit: true, source: .shortcut)
         _ = try restored.capture(zeroFare)
         try restored.update(settled)
-        try require(try restored.restore(from: snapshot) == 2, "Restore merges exactly the missing IDs")
-        try require(try restored.restore(from: snapshot) == 0, "Importing twice is safe")
+        try require(try restored.restore(from: snapshot) == .init(inserted: 2, removed: 0), "Restore merges exactly the missing IDs")
+        try require(try restored.restore(from: snapshot) == .init(inserted: 0, removed: 0), "Importing twice is safe")
         let restoredEntries = try restored.entries()
         try require(restoredEntries.contains(settled), "Local fare correction survives restore")
         try require(restoredEntries.contains(blankFare), "Pending data survives restore")
@@ -58,6 +59,26 @@ enum LedgerChecks {
             try require(try restored.entries() == restoredEntries, "Invalid restore leaves the ledger untouched")
         }
 
+        try store.delete(id: coffee.id)
+        let deletionRevision = try store.revision()
+        try store.delete(id: coffee.id)
+        try require(try store.revision() == deletionRevision, "Deleting the same record twice is safe")
+        try require(try store.restore(from: snapshot) == .init(inserted: 0, removed: 0),
+                    "An older snapshot cannot resurrect a locally deleted record")
+        do {
+            _ = try store.capture(coffee)
+            throw CheckFailure(message: "A shortcut retried a deleted ID successfully")
+        } catch LedgerError.deletedRecord {}
+
+        let afterDeletion = root.appendingPathComponent("after-deletion.sqlite")
+        try store.snapshot(to: afterDeletion)
+        try require(try restored.restore(from: afterDeletion) == .init(inserted: 0, removed: 1),
+                    "Restoring a new snapshot removes the deleted row from the other device")
+        try require(try restored.entries().contains(settled), "Applying deletions preserves unrelated local edits")
+
+        try checkLegacyLedger(at: root.appendingPathComponent("legacy.sqlite"), andRestoreTo: store)
+        try checkSpendingSummary()
+
         let concurrent = LedgerStore(url: root.appendingPathComponent("concurrent.sqlite"))
         try await withThrowingTaskGroup(of: Void.self) { group in
             for index in 0..<30 {
@@ -68,13 +89,86 @@ enum LedgerChecks {
             try await group.waitForAll()
         }
         try require(try concurrent.entries().count == 16, "Concurrent writes keep all distinct payments and deduplicate retries")
-        print("Passed ledger checks for amounts, MRT, concurrent capture, SQLite snapshot and restore, and CSV.")
+        print("Passed ledger checks for amounts, MRT, concurrent capture, deletion, migration, backups, time zones, and spending totals.")
     }
 
-    private static func entry(merchant: String, amount: Decimal?, transit: Bool = false) -> LedgerEntry {
-        LedgerEntry(date: Date(timeIntervalSince1970: 1_789_000_000), card: "Test card", merchant: merchant,
-                    amount: amount, currency: "SGD", location: "1.2837, 103.8607",
-                    isTransit: transit, source: .shortcut)
+    private static func checkLegacyLedger(at url: URL, andRestoreTo destination: LedgerStore) throws {
+        let oldID = uuidForLegacyEntry
+        var handle: OpaquePointer?
+        let status = sqlite3_open(url.path, &handle)
+        defer { sqlite3_close(handle) }
+        try require(status == SQLITE_OK, "Create the version-one fixture")
+        let result = sqlite3_exec(handle, """
+            PRAGMA application_id = 1414817108;
+            PRAGMA user_version = 1;
+            CREATE TABLE ledger (id TEXT PRIMARY KEY, date REAL NOT NULL, card TEXT, merchant TEXT, amount TEXT,
+                currency TEXT, location TEXT, transit INTEGER, zero_confirmed INTEGER, source TEXT, duplicate_review INTEGER);
+            CREATE TABLE metadata (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+            INSERT INTO metadata VALUES (1, 1);
+            INSERT INTO ledger VALUES ('\(oldID)', 1790000000, 'Card', 'MRT', '2.30', 'SGD', NULL, 1, 0, 'shortcut', 0);
+            """, nil, nil, nil)
+        try require(result == SQLITE_OK, "Populate the version-one fixture")
+
+        try require(try destination.restore(from: url) == .init(inserted: 1, removed: 0), "Read a version-one backup")
+        let upgraded = LedgerStore(url: url)
+        let retained = try upgraded.entries()
+        try require(retained.count == 1 && retained.first?.category == .transport, "Upgrade legacy transit records in place")
+        try require(retained.first?.date.timeIntervalSince1970 == 1_790_000_000, "Migration preserves absolute dates")
+        try upgraded.delete(id: oldID)
+        try require(try upgraded.entries().isEmpty && upgraded.revision() > 1, "Deleting the last transaction still marks the backup as changed")
+    }
+
+    private static let uuidForLegacyEntry = "0FC8684E-93F0-4EA7-8ECF-3D6E77C632E1"
+
+    private static func checkSpendingSummary() throws {
+        let timestamp = ISO8601DateFormatter()
+        let before = timestamp.date(from: "2026-11-30T15:59:59Z")!
+        let first = timestamp.date(from: "2026-11-30T16:00:00Z")!
+        let last = timestamp.date(from: "2026-12-01T15:59:59Z")!
+        let after = timestamp.date(from: "2026-12-01T16:00:00Z")!
+        let calendar = LedgerTimeZone.singapore.calendar
+        let todayOnly = SpendingSummary.days(from: first, through: last, calendar: calendar)
+        let meals = entry(merchant: "Cafe", amount: 12, date: first, category: .food)
+        let refund = entry(merchant: "Cafe", amount: -2, date: last, category: .food)
+        let trip = entry(merchant: "Ride", amount: 5, date: first, currency: "USD", category: .transport)
+        let pending = entry(merchant: "MRT", amount: nil, transit: true, date: first)
+        let records = [
+            meals, refund, trip, pending,
+            entry(merchant: "Before", amount: 40, date: before, category: .food),
+            entry(merchant: "After", amount: 40, date: after, category: .food)
+        ]
+        let report = SpendingSummary(entries: records, interval: todayOnly)
+        try require(report.totals == [.init(currency: "SGD", amount: 10), .init(currency: "USD", amount: 5)],
+                    "UTC+8 starts and ends the selected day, and currencies remain separate")
+        try require(report.categories.map(\.category) == [.food, .transport] && report.pendingCount == 1,
+                    "Totals group categories and count pending records separately")
+        let food = SpendingSummary(entries: records, interval: todayOnly, category: .food)
+        try require(food.totals == [.init(currency: "SGD", amount: 10)] && food.pendingCount == 0,
+                    "Filtering by category applies to totals and pending records")
+        let month = calendar.dateInterval(of: .month, for: first)
+        try require(month?.start == first, "UTC+8 December begins at 16:00 UTC on November 30")
+        let csv = LedgerCSV.export([meals], timeZone: calendar.timeZone)
+        try require(csv.contains("2026-12-01T00:00:00.000+08:00") && csv.contains("2026-11-30T16:00:00.000Z"),
+                    "CSV includes both UTC and the ledger time with an explicit offset")
+
+        var pacific = Calendar(identifier: .gregorian)
+        pacific.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        let springForward = timestamp.date(from: "2026-03-08T15:00:00Z")!
+        try require(SpendingSummary.days(from: springForward, through: springForward, calendar: pacific)?.duration == 23 * 3_600,
+                    "A custom date range follows local calendar days over daylight saving time")
+    }
+
+    private static func entry(
+        merchant: String,
+        amount: Decimal?,
+        transit: Bool = false,
+        date: Date = Date(timeIntervalSince1970: 1_789_000_000),
+        currency: String = "SGD",
+        category: LedgerEntry.Category? = nil
+    ) -> LedgerEntry {
+        LedgerEntry(date: date, card: "Test card", merchant: merchant, amount: amount,
+                    currency: currency, location: "1.2837, 103.8607", isTransit: transit,
+                    source: .shortcut, category: category)
     }
 
     private static func require(_ condition: Bool, _ message: String) throws {

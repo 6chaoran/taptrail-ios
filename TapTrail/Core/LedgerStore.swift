@@ -4,8 +4,9 @@ import SQLite3
 struct LedgerStore: Sendable {
     let url: URL
     private static let applicationID: Int64 = 1_414_817_108
-    private static let schemaVersion: Int64 = 1
-    private static let columns = "id, date, card, merchant, amount, currency, location, transit, zero_confirmed, source, duplicate_review"
+    private static let schemaVersion: Int64 = 2
+    private static let legacyColumns = "id, date, card, merchant, amount, currency, location, transit, zero_confirmed, source, duplicate_review"
+    private static let columns = "\(legacyColumns), category"
 
     static func local() throws -> LedgerStore {
         let directory = try FileManager.default.url(
@@ -33,7 +34,7 @@ struct LedgerStore: Sendable {
             try insert(entry, into: db)
             let query = try db.prepare("SELECT \(Self.columns) FROM ledger WHERE id = ?")
             try query.bind(entry.id, at: 1)
-            guard try query.next() else { throw LedgerError.invalidRecord }
+            guard try query.next() else { throw LedgerError.deletedRecord }
             return try readEntry(from: query)
         }
     }
@@ -42,12 +43,19 @@ struct LedgerStore: Sendable {
         let db = try open()
         let statement = try db.prepare("""
             UPDATE ledger SET date = ?, card = ?, merchant = ?, amount = ?, currency = ?, location = ?,
-                transit = ?, zero_confirmed = ?, source = ?, duplicate_review = ? WHERE id = ?
+                transit = ?, zero_confirmed = ?, source = ?, duplicate_review = ?, category = ? WHERE id = ?
             """)
         try bindFields(entry, to: statement, startingAt: 1)
-        try statement.bind(entry.id, at: 11)
+        try statement.bind(entry.id, at: 12)
         try statement.execute()
         guard db.changes == 1 else { throw LedgerError.invalidRecord }
+    }
+
+    func delete(id: String) throws {
+        let db = try open()
+        try db.transaction {
+            _ = try markDeleted(id, in: db)
+        }
     }
 
     func revision() throws -> Int64 {
@@ -67,49 +75,58 @@ struct LedgerStore: Sendable {
         try target.execute("PRAGMA journal_mode = DELETE")
     }
 
-    /// Imports missing IDs in one transaction. Existing entries, including manually reviewed fares, win.
-    func restore(from snapshot: URL) throws -> Int {
+    /// Restores missing IDs and propagates deletions; existing edits win for rows that remain active.
+    func restore(from snapshot: URL) throws -> RestoreResult {
         let source = try SQLiteConnection(url: snapshot, flags: SQLITE_OPEN_READONLY)
         try source.execute("PRAGMA trusted_schema = OFF")
+        let version = try source.integer("PRAGMA user_version")
         guard try source.integer("PRAGMA application_id") == Self.applicationID,
-              try source.integer("PRAGMA user_version") == Self.schemaVersion,
+              (1...Self.schemaVersion).contains(version),
               try source.string("PRAGMA quick_check") == "ok" else { throw LedgerError.invalidBackup }
-        let records = try readEntries(from: source)
+        let records = try readEntries(from: source, hasCategories: version >= 2)
+        let deletedIDs = version >= 2 ? try readDeletedIDs(from: source) : []
         let db = try open()
         return try db.transaction {
+            var removed = 0
+            for id in deletedIDs {
+                removed += try markDeleted(id, in: db)
+            }
             var imported = 0
             for entry in records {
                 imported += try insert(entry, into: db)
             }
-            return imported
+            return RestoreResult(inserted: imported, removed: removed)
         }
+    }
+
+    struct RestoreResult: Equatable, Sendable {
+        let inserted: Int
+        let removed: Int
     }
 
     private func open() throws -> SQLiteConnection {
         let db = try SQLiteConnection(url: url, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
-        let version = try db.integer("PRAGMA user_version")
-        if version == 0 {
+        if try db.integer("PRAGMA user_version") < Self.schemaVersion {
             try db.transaction {
-                let lockedVersion = try db.integer("PRAGMA user_version")
-                guard lockedVersion == 0 else { return }
-                try db.execute("""
-                    CREATE TABLE ledger (
-                        id TEXT PRIMARY KEY NOT NULL, date REAL NOT NULL, card TEXT, merchant TEXT,
-                        amount TEXT, currency TEXT, location TEXT, transit INTEGER NOT NULL CHECK(transit IN (0, 1)),
-                        zero_confirmed INTEGER NOT NULL CHECK(zero_confirmed IN (0, 1)),
-                        source TEXT NOT NULL CHECK(source IN ('shortcut', 'manual')),
-                        duplicate_review INTEGER NOT NULL CHECK(duplicate_review IN (0, 1, 2))
-                    );
-                    CREATE INDEX ledger_date ON ledger(date DESC, id);
-                    CREATE TABLE metadata (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL);
-                    INSERT INTO metadata VALUES (1, 0);
-                    CREATE TRIGGER ledger_insert AFTER INSERT ON ledger
-                    BEGIN UPDATE metadata SET revision = revision + 1 WHERE id = 1; END;
-                    CREATE TRIGGER ledger_update AFTER UPDATE ON ledger
-                    BEGIN UPDATE metadata SET revision = revision + 1 WHERE id = 1; END;
-                    PRAGMA application_id = \(Self.applicationID);
-                    PRAGMA user_version = \(Self.schemaVersion);
-                    """)
+                switch try db.integer("PRAGMA user_version") {
+                case 0:
+                    try createSchema(in: db)
+                    fallthrough
+                case 1:
+                    guard try db.integer("PRAGMA application_id") == Self.applicationID else {
+                        throw LedgerError.invalidBackup
+                    }
+                    try db.execute("""
+                        ALTER TABLE ledger ADD COLUMN category TEXT;
+                        CREATE TABLE deleted_ledger (id TEXT PRIMARY KEY NOT NULL);
+                        CREATE TRIGGER ledger_tombstone AFTER INSERT ON deleted_ledger
+                        BEGIN UPDATE metadata SET revision = revision + 1 WHERE id = 1; END;
+                        UPDATE metadata SET revision = revision + 1 WHERE id = 1 AND revision > 0;
+                        PRAGMA user_version = 2;
+                        """)
+                default:
+                    break
+                }
             }
         }
         guard try db.integer("PRAGMA application_id") == Self.applicationID,
@@ -120,16 +137,59 @@ struct LedgerStore: Sendable {
         return db
     }
 
+    private func createSchema(in db: SQLiteConnection) throws {
+        try db.execute("""
+            CREATE TABLE ledger (
+                id TEXT PRIMARY KEY NOT NULL, date REAL NOT NULL, card TEXT, merchant TEXT,
+                amount TEXT, currency TEXT, location TEXT, transit INTEGER NOT NULL CHECK(transit IN (0, 1)),
+                zero_confirmed INTEGER NOT NULL CHECK(zero_confirmed IN (0, 1)),
+                source TEXT NOT NULL CHECK(source IN ('shortcut', 'manual')),
+                duplicate_review INTEGER NOT NULL CHECK(duplicate_review IN (0, 1, 2))
+            );
+            CREATE INDEX ledger_date ON ledger(date DESC, id);
+            CREATE TABLE metadata (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL);
+            INSERT INTO metadata VALUES (1, 0);
+            CREATE TRIGGER ledger_insert AFTER INSERT ON ledger
+            BEGIN UPDATE metadata SET revision = revision + 1 WHERE id = 1; END;
+            CREATE TRIGGER ledger_update AFTER UPDATE ON ledger
+            BEGIN UPDATE metadata SET revision = revision + 1 WHERE id = 1; END;
+            PRAGMA application_id = \(Self.applicationID);
+            """)
+    }
+
     @discardableResult
     private func insert(_ entry: LedgerEntry, into db: SQLiteConnection) throws -> Int {
         let statement = try db.prepare("""
-            INSERT INTO ledger (\(Self.columns)) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO ledger (\(Self.columns))
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE NOT EXISTS (SELECT 1 FROM deleted_ledger WHERE id = ?)
             ON CONFLICT(id) DO NOTHING
             """)
         try statement.bind(entry.id, at: 1)
         try bindFields(entry, to: statement, startingAt: 2)
+        try statement.bind(entry.id, at: 13)
         try statement.execute()
         return db.changes
+    }
+
+    private func markDeleted(_ id: String, in db: SQLiteConnection) throws -> Int {
+        let tombstone = try db.prepare("INSERT INTO deleted_ledger (id) VALUES (?) ON CONFLICT(id) DO NOTHING")
+        try tombstone.bind(id, at: 1)
+        try tombstone.execute()
+        let remove = try db.prepare("DELETE FROM ledger WHERE id = ?")
+        try remove.bind(id, at: 1)
+        try remove.execute()
+        return db.changes
+    }
+
+    private func readDeletedIDs(from db: SQLiteConnection) throws -> [String] {
+        let query = try db.prepare("SELECT id FROM deleted_ledger")
+        var ids: [String] = []
+        while try query.next() {
+            guard let id = query.text(at: 0), UUID(uuidString: id) != nil else { throw LedgerError.invalidBackup }
+            ids.append(id)
+        }
+        return ids
     }
 
     private func bindFields(_ entry: LedgerEntry, to query: SQLiteStatement, startingAt index: Int32) throws {
@@ -143,10 +203,12 @@ struct LedgerStore: Sendable {
         try query.bind(entry.zeroConfirmed, at: index + 7)
         try query.bind(entry.source.rawValue, at: index + 8)
         try query.bind(entry.duplicateReview.rawValue, at: index + 9)
+        try query.bind(entry.category.rawValue, at: index + 10)
     }
 
-    private func readEntries(from db: SQLiteConnection) throws -> [LedgerEntry] {
-        let query = try db.prepare("SELECT \(Self.columns) FROM ledger ORDER BY date DESC, id")
+    private func readEntries(from db: SQLiteConnection, hasCategories: Bool = true) throws -> [LedgerEntry] {
+        let columns = hasCategories ? Self.columns : "\(Self.legacyColumns), NULL AS category"
+        let query = try db.prepare("SELECT \(columns) FROM ledger ORDER BY date DESC, id")
         var entries: [LedgerEntry] = []
         while try query.next() {
             entries.append(try readEntry(from: query))
@@ -169,7 +231,8 @@ struct LedgerStore: Sendable {
             card: query.text(at: 2), merchant: query.text(at: 3), amount: amount,
             currency: query.text(at: 5), location: query.text(at: 6),
             isTransit: query.integer(at: 7) == 1, zeroConfirmed: query.integer(at: 8) == 1,
-            source: source, duplicateReview: duplicateReview
+            source: source, duplicateReview: duplicateReview,
+            category: query.text(at: 11).flatMap(LedgerEntry.Category.init(rawValue:))
         )
     }
 }
@@ -178,12 +241,14 @@ enum LedgerError: LocalizedError {
     case database(String)
     case invalidBackup
     case invalidRecord
+    case deletedRecord
 
     var errorDescription: String? {
         switch self {
         case .database(let message): "SQLite 保存或读取失败：\(message)"
         case .invalidBackup: "请选择由兼容版本的滴账生成的 SQLite 备份。"
         case .invalidRecord: "有一笔记录无法读取或已经不存在。"
+        case .deletedRecord: "这笔记录已经删除。"
         }
     }
 }

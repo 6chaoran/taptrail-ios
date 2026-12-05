@@ -6,6 +6,8 @@
 
 在 GitHub 仓库的 **Actions → Build iPhone IPA** 里点击 **Run workflow**。macOS runner 会检查账本、用 Xcode 构建 App，并把未签名的 IPA 放到该次运行的 **Artifacts → TapTrail-IPA**。下载 ZIP 后，用 iPhone 的「文件」App 解压即可看到 `TapTrail.ipa`。安装时仍使用你现有的侧载签名流程。工作流无需在 GitHub 保存 Apple 账号或签名密钥。
 
+需要给侧载工具提供 URL 时，在运行工作流时勾选 **Publish a direct IPA link as a GitHub prerelease**。完成后可从运行摘要复制 `TapTrail.ipa` 的直链。
+
 ## 在 Mac 上构建 IPA
 
 本地构建需要一台装有 Xcode 26 或更新版本的 Mac。App 的部署目标是 iOS 17，使用 SwiftUI、App Intents 和系统 SQLite。

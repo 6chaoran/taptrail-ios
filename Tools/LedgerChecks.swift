@@ -123,36 +123,39 @@ enum LedgerChecks {
 
     private static func checkCapturedPaymentTimes() throws {
         let formatter = ISO8601DateFormatter()
-        let morning = formatter.date(from: "2026-12-06T11:22:00+08:00")!
+        let minuteBefore = formatter.date(from: "2026-12-06T12:22:00+08:00")!
         let evening = formatter.date(from: "2026-12-06T23:22:00+08:00")!
         let received = formatter.date(from: "2026-12-06T12:23:00+08:00")!
-        let calendar = LedgerTimeZone.singapore.calendar
 
-        let repair = CapturedPaymentTime.resolve(iso8601: nil, shortcutDate: evening, receivedAt: received, calendar: calendar)
-        try require(repair == .init(date: morning, source: .correctedAMPM), "Correct 23:22 to 11:22 when received at 12:23")
+        let fallback = CapturedPaymentTime.resolve(iso8601: nil, shortcutDate: evening, receivedAt: received)
+        try require(fallback == .init(date: received, source: .received),
+                    "23:22 received at 12:23 uses the receipt time as a fallback without guessing the hour")
 
-        let offset = CapturedPaymentTime.resolve(
-            iso8601: "2026-12-06T03:22:00.125Z", shortcutDate: evening, receivedAt: received, calendar: calendar
+        for transaction in [minuteBefore, received] {
+            let resolved = CapturedPaymentTime.resolve(iso8601: nil, shortcutDate: transaction, receivedAt: received)
+            try require(resolved == .init(date: transaction, source: .shortcutDate),
+                        "Valid 12:22 and 12:23 dates keep their original instant and source")
+        }
+
+        let explicitOffset = CapturedPaymentTime.resolve(
+            iso8601: "2026-12-06T12:22:00.125+08:00", shortcutDate: evening, receivedAt: received
         )
-        try require(offset == .init(date: morning.addingTimeInterval(0.125), source: .iso8601),
-                    "An explicit offset and fractional seconds take priority over a misparsed date")
-        let localOffset = CapturedPaymentTime.resolve(
-            iso8601: "2026-12-06T11:22:00+08:00", shortcutDate: nil, receivedAt: received, calendar: calendar
+        try require(explicitOffset == .init(date: minuteBefore.addingTimeInterval(0.125), source: .iso8601),
+                    "A valid explicit offset takes priority over an invalid date")
+
+        let futureISO = CapturedPaymentTime.resolve(
+            iso8601: "2026-12-06T23:22:00+08:00", shortcutDate: minuteBefore, receivedAt: received
         )
-        try require(localOffset == .init(date: morning, source: .iso8601), "An explicit +08:00 timestamp resolves to the intended instant")
+        try require(futureISO == .init(date: minuteBefore, source: .shortcutDate),
+                    "A future ISO string cannot override a valid transaction date")
 
         let validEvening = CapturedPaymentTime.resolve(
-            iso8601: nil, shortcutDate: evening, receivedAt: evening.addingTimeInterval(60), calendar: calendar
+            iso8601: nil, shortcutDate: evening, receivedAt: evening.addingTimeInterval(60)
         )
         try require(validEvening == .init(date: evening, source: .shortcutDate), "A valid evening transaction keeps its original time")
 
-        let distant = formatter.date(from: "2026-12-06T16:22:00+08:00")!
-        let fallback = CapturedPaymentTime.resolve(
-            iso8601: nil, shortcutDate: distant, receivedAt: received, calendar: calendar
-        )
-        try require(fallback == .init(date: received, source: .received), "An ambiguous future timestamp falls back to receipt time")
         let missingOffset = CapturedPaymentTime.resolve(
-            iso8601: "2026-12-06T11:22:00", shortcutDate: nil, receivedAt: received, calendar: calendar
+            iso8601: "2026-12-06T12:22:00", shortcutDate: nil, receivedAt: received
         )
         try require(missingOffset == .init(date: received, source: .received), "Do not treat an offset-free string as an explicit time")
     }

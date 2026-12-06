@@ -77,6 +77,7 @@ enum LedgerChecks {
         try require(try restored.entries().contains(settled), "Applying deletions preserves unrelated local edits")
 
         try checkLegacyLedger(at: root.appendingPathComponent("legacy.sqlite"), andRestoreTo: store)
+        try checkMerchantCategories(in: root)
         try checkSpendingSummary()
         try checkCapturedPaymentTimes()
 
@@ -90,7 +91,7 @@ enum LedgerChecks {
             try await group.waitForAll()
         }
         try require(try concurrent.entries().count == 16, "Concurrent writes keep all distinct payments and deduplicate retries")
-        print("Passed ledger checks for payment capture, deletion, migration, backups, time zones, and spending totals.")
+        print("Passed ledger checks for capture, merchant categories, migration, backups, deletion, time zones, and spending totals.")
     }
 
     private static func checkLegacyLedger(at url: URL, andRestoreTo destination: LedgerStore) throws {
@@ -120,6 +121,51 @@ enum LedgerChecks {
     }
 
     private static let uuidForLegacyEntry = "0FC8684E-93F0-4EA7-8ECF-3D6E77C632E1"
+
+    private static func checkMerchantCategories(in root: URL) throws {
+        let store = LedgerStore(url: root.appendingPathComponent("categories.sqlite"))
+        let first = entry(merchant: "Common Man Coffee", amount: 12, category: .food)
+        _ = try store.capture(first, learnCategory: true)
+        let next = entry(merchant: "  COMMON  MAN coffee  ", amount: 15)
+        try require(try store.capture(next).category == .food, "Apply an explicit rule to a normalized merchant name")
+        try require(try store.capture(entry(merchant: "Common Man Coffee - East", amount: 8)).category == .uncategorized,
+                    "Merchant branches keep separate rules")
+
+        try store.update(first.categorized(as: .shopping), learnCategory: true)
+        try store.update(next.categorized(as: .food))
+        _ = try store.capture(first, learnCategory: true)
+        try require(try store.entries().first { $0.id == next.id }?.category == .food,
+                    "Changing the default does not rewrite older entries")
+        let future = entry(merchant: "Common Man Coffee", amount: 3)
+        try require(try store.capture(future).category == .shopping,
+                    "Untouched edits and retried captures do not replace the latest explicit choice")
+
+        let backup = root.appendingPathComponent("category-backup.sqlite")
+        try store.snapshot(to: backup)
+        let restored = LedgerStore(url: root.appendingPathComponent("category-restored.sqlite"))
+        _ = try restored.restore(from: backup)
+        try require(try restored.capture(entry(merchant: "Common Man Coffee", amount: 5)).category == .shopping,
+                    "Backup retains the rule even when older entries have conflicting categories")
+
+        let legacyURL = root.appendingPathComponent("categories-version-two.sqlite")
+        let legacy = LedgerStore(url: legacyURL)
+        _ = try legacy.capture(entry(merchant: "Cafe", amount: 2, category: .food))
+        _ = try legacy.capture(entry(merchant: "CAFE ", amount: 3, category: .food))
+        _ = try legacy.capture(entry(merchant: "Mixed Store", amount: 10, category: .shopping))
+        _ = try legacy.capture(entry(merchant: "Mixed Store", amount: 5, category: .groceries))
+        var handle: OpaquePointer?
+        let opened = sqlite3_open(legacyURL.path, &handle)
+        defer { sqlite3_close(handle) }
+        try require(opened == SQLITE_OK, "Open the version-two fixture")
+        let downgraded = sqlite3_exec(handle, "DROP TABLE merchant_categories; PRAGMA user_version = 2;", nil, nil, nil)
+        try require(downgraded == SQLITE_OK, "Prepare a version-two database without stored rules")
+        let fromV2 = LedgerStore(url: root.appendingPathComponent("categories-v2-restored.sqlite"))
+        _ = try fromV2.restore(from: legacyURL)
+        for candidate in [legacy, fromV2] {
+            try require(try candidate.merchantCategories() == ["cafe": .food],
+                        "Migration and older backups seed matching categories and skip conflicts")
+        }
+    }
 
     private static func checkCapturedPaymentTimes() throws {
         let formatter = ISO8601DateFormatter()
@@ -185,6 +231,14 @@ enum LedgerChecks {
         let food = SpendingSummary(entries: records, interval: todayOnly, category: .food)
         try require(food.totals == [.init(currency: "SGD", amount: 10)] && food.pendingCount == 0,
                     "Filtering by category applies to totals and pending records")
+        let ranked = SpendingSummary(entries: records + [
+            entry(merchant: "Shop", amount: 15, date: first, category: .shopping),
+            entry(merchant: "Bus Refund", amount: -7, date: first, category: .transport)
+        ], interval: todayOnly)
+        try require(ranked.rankedCategories(currency: "SGD") == [
+            .init(category: .shopping, amount: 15), .init(category: .food, amount: 10),
+            .init(category: .transport, amount: -7)
+        ], "Bars rank net spending descending and keep currencies separate")
         let month = calendar.dateInterval(of: .month, for: first)
         try require(month?.start == first, "UTC+8 December begins at 16:00 UTC on November 30")
         let csv = LedgerCSV.export([meals], timeZone: calendar.timeZone)

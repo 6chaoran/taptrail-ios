@@ -132,6 +132,17 @@ struct LedgerEntry: Identifiable, Equatable, Sendable {
         return value
     }
 
+    static func merchantKey(_ merchant: String?) -> String? {
+        clean(merchant)?.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            .lowercased().precomposedStringWithCanonicalMapping
+    }
+
+    func categorized(as category: Category) -> Self {
+        Self(id: id, date: date, card: card, merchant: merchant, amount: amount, currency: currency,
+             location: location, isTransit: isTransit, zeroConfirmed: zeroConfirmed, source: source,
+             duplicateReview: duplicateReview, category: category)
+    }
+
     static func currencyCode(_ value: String?) -> String? {
         guard let code = clean(value)?.uppercased(),
               Locale.Currency.isoCurrencies.contains(where: { $0.identifier == code }) else { return nil }

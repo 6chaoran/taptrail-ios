@@ -56,6 +56,13 @@ struct SpendingSummary {
         var id: LedgerEntry.Category { category }
     }
 
+    struct RankedCategory: Identifiable, Equatable {
+        let category: LedgerEntry.Category
+        let amount: Decimal
+
+        var id: LedgerEntry.Category { category }
+    }
+
     let totals: [Total]
     let categories: [CategoryTotal]
     let pendingCount: Int
@@ -89,6 +96,18 @@ struct SpendingSummary {
         guard firstDay <= lastDay,
               let nextDay = calendar.date(byAdding: .day, value: 1, to: lastDay) else { return nil }
         return DateInterval(start: firstDay, end: nextDay)
+    }
+
+    func rankedCategories(currency: String) -> [RankedCategory] {
+        categories.compactMap { group in
+            group.totals.first { $0.currency == currency }.map {
+                RankedCategory(category: group.category, amount: $0.amount)
+            }
+        }
+        .sorted { left, right in
+            if left.amount == right.amount { return left.category.rawValue < right.category.rawValue }
+            return left.amount > right.amount
+        }
     }
 
     private static func sortedTotals(_ values: [String: Decimal]) -> [Total] {

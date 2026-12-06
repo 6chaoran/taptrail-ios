@@ -9,7 +9,11 @@ struct LedgerView: View {
     @State private var filter = LedgerFilter.all
 
     private var visibleEntries: [LedgerEntry] {
-        filter == .pending ? pendingEntries : model.entries
+        switch filter {
+        case .all: model.entries
+        case .uncategorized: model.entries.filter { $0.category == .uncategorized }
+        case .pending: pendingEntries
+        }
     }
 
     private var pendingEntries: [LedgerEntry] {
@@ -36,6 +40,7 @@ struct LedgerView: View {
                     .accessibilityHint("打开消费汇总")
                     Picker("交易筛选", selection: $filter) {
                         Text("全部").tag(LedgerFilter.all)
+                        Text("未分类").tag(LedgerFilter.uncategorized)
                         Text("待处理（\(pendingEntries.count)）").tag(LedgerFilter.pending)
                     }
                     .pickerStyle(.segmented)
@@ -69,8 +74,11 @@ struct LedgerView: View {
         }
         .sheet(isPresented: $showingSettings) { SettingsView(model: model) }
         .sheet(item: $editor) { route in
-            EntryEditor(entry: route.entry, suspectedDuplicate: model.suspectedIDs.contains(route.id)) { entry in
-                try await model.save(entry, editing: route.entry != nil)
+            EntryEditor(
+                entry: route.entry, suspectedDuplicate: model.suspectedIDs.contains(route.id),
+                merchantCategories: model.merchantCategories
+            ) { entry, learnCategory in
+                try await model.save(entry, editing: route.entry != nil, learnCategory: learnCategory)
             } delete: { id in
                 try await model.delete(id: id)
             }
@@ -91,7 +99,7 @@ struct LedgerView: View {
             HStack {
                 Label("本月已入账", systemImage: "wave.3.right")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(TapPalette.mint)
+                    .foregroundStyle(TapPalette.azure)
                 Spacer(minLength: 8)
                 Text(Date.now, format: .dateTime.year().month().using(calendar))
                     .font(.footnote)
@@ -122,11 +130,7 @@ struct LedgerView: View {
         }
         .padding(21)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            LinearGradient(colors: [TapPalette.surface, Color(red: 0.09, green: 0.21, blue: 0.23)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing),
-            in: RoundedRectangle(cornerRadius: 24)
-        )
+        .background(TapPalette.surface, in: RoundedRectangle(cornerRadius: 24))
     }
 
     private func totalAmount(_ total: SpendingSummary.Total) -> some View {
@@ -138,25 +142,35 @@ struct LedgerView: View {
     private func currencyCode(_ code: String) -> some View {
         Text(code)
             .font(.caption.monospaced().weight(.semibold))
-            .foregroundStyle(TapPalette.mint)
+            .foregroundStyle(TapPalette.azure)
     }
 
     private var history: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        let days = Dictionary(grouping: visibleEntries) { calendar.startOfDay(for: $0.date) }
+        return LazyVStack(alignment: .leading, spacing: 18) {
             if visibleEntries.isEmpty {
                 ContentUnavailableView(
-                    filter == .pending ? "没有待处理的交易" : "还没有消费记录",
-                    systemImage: filter == .pending ? "checkmark.circle" : "receipt",
+                    filter.emptyMessage,
+                    systemImage: filter == .all ? "receipt" : "checkmark.circle",
                     description: filter == .all ? Text("在快捷指令中添加「记录 Apple Pay 消费」，或手动记一笔。") : nil
                 )
                 .padding(.vertical, 22)
             } else {
-                Text("交易记录").font(.headline)
-                LazyVStack(spacing: 9) {
-                    ForEach(visibleEntries) { entry in
-                        Button { editor = .existing(entry) } label: { entryRow(entry) }
-                            .buttonStyle(.plain)
-                            .accessibilityHint("编辑交易详情")
+                ForEach(days.keys.sorted(by: >), id: \.self) { day in
+                    VStack(alignment: .leading, spacing: 9) {
+                        Text(day, format: .dateTime.month(.abbreviated).day().using(calendar))
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                        let entries = days[day, default: []]
+                        LazyVStack(spacing: 0) {
+                            ForEach(entries) { entry in
+                                Button { editor = .existing(entry) } label: { entryRow(entry) }
+                                    .buttonStyle(.plain)
+                                    .accessibilityHint("编辑交易详情")
+                                if entry.id != entries.last?.id { Divider().padding(.horizontal, 13) }
+                            }
+                        }
+                        .background(TapPalette.surface, in: RoundedRectangle(cornerRadius: 16))
                     }
                 }
             }
@@ -166,9 +180,9 @@ struct LedgerView: View {
     private func entryRow(_ entry: LedgerEntry) -> some View {
         let status = entry.status
         return HStack(alignment: .top, spacing: 12) {
-            Image(systemName: entry.isTransit ? "tram.fill" : "creditcard.fill")
+            Image(systemName: entry.category.icon)
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(entry.isTransit ? TapPalette.amber : TapPalette.mint)
+                .foregroundStyle(TapPalette.azure)
                 .frame(width: 37, height: 37)
                 .background(TapPalette.ink, in: RoundedRectangle(cornerRadius: 12))
                 .accessibilityHidden(true)
@@ -186,20 +200,17 @@ struct LedgerView: View {
         }
         .padding(13)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(TapPalette.surface, in: RoundedRectangle(cornerRadius: 16))
+        .contentShape(Rectangle())
     }
 
     private func entryDetails(_ entry: LedgerEntry) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(entry.merchant ?? "未知商户")
                 .font(.subheadline.weight(.semibold))
-            Text(entry.date, format: .dateTime.month(.abbreviated).day().hour().minute().using(calendar))
+            Text(entry.category.title)
                 .font(.caption)
-                .foregroundStyle(TapPalette.faded)
-            let category = entry.category == .uncategorized ? nil : entry.category.title
-            if let details = [entry.card, category, entry.location].compactMap({ $0 }).joined(separator: " · ").nilIfEmpty {
-                Text(details).font(.caption).foregroundStyle(TapPalette.faded)
-            }
+                .foregroundStyle(entry.category == .uncategorized ? TapPalette.azure : TapPalette.faded)
+            if let card = entry.card { Text(card).font(.caption2).foregroundStyle(TapPalette.faded) }
         }
     }
 
@@ -215,11 +226,24 @@ struct LedgerView: View {
             } else if model.suspectedIDs.contains(entry.id) {
                 Text("疑似重复").font(.caption.weight(.medium)).foregroundStyle(TapPalette.amber)
             }
+            Text(entry.date, format: .dateTime.hour().minute().using(calendar))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(TapPalette.faded)
         }
     }
 }
 
-private enum LedgerFilter: Hashable { case all, pending }
+private enum LedgerFilter: Hashable {
+    case all, uncategorized, pending
+
+    var emptyMessage: String {
+        switch self {
+        case .all: "还没有消费记录"
+        case .uncategorized: "没有未分类的交易"
+        case .pending: "没有待处理的交易"
+        }
+    }
+}
 
 private enum EditorRoute: Identifiable {
     case new
@@ -233,6 +257,18 @@ private enum EditorRoute: Identifiable {
     }
 }
 
-private extension String {
-    var nilIfEmpty: String? { isEmpty ? nil : self }
+private extension LedgerEntry.Category {
+    var icon: String {
+        switch self {
+        case .uncategorized: "creditcard"
+        case .food: "cup.and.saucer"
+        case .transport: "tram"
+        case .groceries: "cart"
+        case .shopping: "bag"
+        case .entertainment: "ticket"
+        case .bills: "doc.text"
+        case .travel: "airplane"
+        case .other: "ellipsis"
+        }
+    }
 }

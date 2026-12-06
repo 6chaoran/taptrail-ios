@@ -4,7 +4,7 @@ import SQLite3
 struct LedgerStore: Sendable {
     let url: URL
     private static let applicationID: Int64 = 1_414_817_108
-    private static let schemaVersion: Int64 = 2
+    private static let schemaVersion: Int64 = 3
     private static let legacyColumns = "id, date, card, merchant, amount, currency, location, transit, zero_confirmed, source, duplicate_review"
     private static let columns = "\(legacyColumns), category"
 
@@ -27,11 +27,23 @@ struct LedgerStore: Sendable {
         try readEntries(from: open())
     }
 
+    func merchantCategories() throws -> [String: LedgerEntry.Category] {
+        try readMerchantCategories(from: open())
+    }
+
     /// Returns the inserted row, or the existing row when a shortcut retries the same request.
-    func capture(_ entry: LedgerEntry) throws -> LedgerEntry {
+    func capture(_ entry: LedgerEntry, learnCategory: Bool = false) throws -> LedgerEntry {
         let db = try open()
         return try db.transaction {
-            try insert(entry, into: db)
+            var recorded = entry
+            let key = LedgerEntry.merchantKey(entry.merchant)
+            if let key, !learnCategory, let category = try merchantCategory(for: key, in: db) {
+                recorded = entry.categorized(as: category)
+            }
+            let inserted = try insert(recorded, into: db)
+            if inserted > 0, learnCategory, let key {
+                try saveMerchantCategory(entry.category, for: key, overwrite: true, in: db)
+            }
             let query = try db.prepare("SELECT \(Self.columns) FROM ledger WHERE id = ?")
             try query.bind(entry.id, at: 1)
             guard try query.next() else { throw LedgerError.deletedRecord }
@@ -39,16 +51,21 @@ struct LedgerStore: Sendable {
         }
     }
 
-    func update(_ entry: LedgerEntry) throws {
+    func update(_ entry: LedgerEntry, learnCategory: Bool = false) throws {
         let db = try open()
-        let statement = try db.prepare("""
-            UPDATE ledger SET date = ?, card = ?, merchant = ?, amount = ?, currency = ?, location = ?,
-                transit = ?, zero_confirmed = ?, source = ?, duplicate_review = ?, category = ? WHERE id = ?
-            """)
-        try bindFields(entry, to: statement, startingAt: 1)
-        try statement.bind(entry.id, at: 12)
-        try statement.execute()
-        guard db.changes == 1 else { throw LedgerError.invalidRecord }
+        try db.transaction {
+            let statement = try db.prepare("""
+                UPDATE ledger SET date = ?, card = ?, merchant = ?, amount = ?, currency = ?, location = ?,
+                    transit = ?, zero_confirmed = ?, source = ?, duplicate_review = ?, category = ? WHERE id = ?
+                """)
+            try bindFields(entry, to: statement, startingAt: 1)
+            try statement.bind(entry.id, at: 12)
+            try statement.execute()
+            guard db.changes == 1 else { throw LedgerError.invalidRecord }
+            if learnCategory, let key = LedgerEntry.merchantKey(entry.merchant) {
+                try saveMerchantCategory(entry.category, for: key, overwrite: true, in: db)
+            }
+        }
     }
 
     func delete(id: String) throws {
@@ -85,6 +102,7 @@ struct LedgerStore: Sendable {
               try source.string("PRAGMA quick_check") == "ok" else { throw LedgerError.invalidBackup }
         let records = try readEntries(from: source, hasCategories: version >= 2)
         let deletedIDs = version >= 2 ? try readDeletedIDs(from: source) : []
+        let merchantRules = version >= 3 ? try readMerchantCategories(from: source) : nil
         let db = try open()
         return try db.transaction {
             var removed = 0
@@ -94,6 +112,13 @@ struct LedgerStore: Sendable {
             var imported = 0
             for entry in records {
                 imported += try insert(entry, into: db)
+            }
+            if let merchantRules {
+                for (key, category) in merchantRules {
+                    try saveMerchantCategory(category, for: key, overwrite: false, in: db)
+                }
+            } else {
+                try seedMerchantCategories(in: db)
             }
             return RestoreResult(inserted: imported, removed: removed)
         }
@@ -124,6 +149,21 @@ struct LedgerStore: Sendable {
                         UPDATE metadata SET revision = revision + 1 WHERE id = 1 AND revision > 0;
                         PRAGMA user_version = 2;
                         """)
+                    fallthrough
+                case 2:
+                    guard try db.integer("PRAGMA application_id") == Self.applicationID else {
+                        throw LedgerError.invalidBackup
+                    }
+                    try db.execute("""
+                        CREATE TABLE merchant_categories (merchant_key TEXT PRIMARY KEY NOT NULL, category TEXT NOT NULL);
+                        CREATE TRIGGER merchant_category_insert AFTER INSERT ON merchant_categories
+                        BEGIN UPDATE metadata SET revision = revision + 1 WHERE id = 1; END;
+                        CREATE TRIGGER merchant_category_update AFTER UPDATE ON merchant_categories
+                        BEGIN UPDATE metadata SET revision = revision + 1 WHERE id = 1; END;
+                        UPDATE metadata SET revision = revision + 1 WHERE id = 1 AND revision > 0;
+                        PRAGMA user_version = 3;
+                        """)
+                    try seedMerchantCategories(in: db)
                 default:
                     break
                 }
@@ -135,6 +175,49 @@ struct LedgerStore: Sendable {
             try db.execute("PRAGMA journal_mode = WAL")
         }
         return db
+    }
+
+    private func seedMerchantCategories(in db: SQLiteConnection) throws {
+        var categoriesByMerchant: [String: Set<LedgerEntry.Category>] = [:]
+        for entry in try readEntries(from: db) where entry.category != .uncategorized && entry.status != .excludedDuplicate {
+            guard let key = LedgerEntry.merchantKey(entry.merchant) else { continue }
+            categoriesByMerchant[key, default: []].insert(entry.category)
+        }
+        for (key, categories) in categoriesByMerchant where categories.count == 1 {
+            if let category = categories.first {
+                try saveMerchantCategory(category, for: key, overwrite: false, in: db)
+            }
+        }
+    }
+
+    private func merchantCategory(for key: String, in db: SQLiteConnection) throws -> LedgerEntry.Category? {
+        let query = try db.prepare("SELECT category FROM merchant_categories WHERE merchant_key = ?")
+        try query.bind(key, at: 1)
+        return try query.next() ? query.text(at: 0).flatMap(LedgerEntry.Category.init(rawValue:)) : nil
+    }
+
+    private func readMerchantCategories(from db: SQLiteConnection) throws -> [String: LedgerEntry.Category] {
+        let query = try db.prepare("SELECT merchant_key, category FROM merchant_categories")
+        var categories: [String: LedgerEntry.Category] = [:]
+        while try query.next() {
+            guard let key = LedgerEntry.merchantKey(query.text(at: 0)),
+                  let category = query.text(at: 1).flatMap(LedgerEntry.Category.init(rawValue:)) else { continue }
+            categories[key] = category
+        }
+        return categories
+    }
+
+    private func saveMerchantCategory(
+        _ category: LedgerEntry.Category, for key: String, overwrite: Bool, in db: SQLiteConnection
+    ) throws {
+        let conflict = overwrite ? "DO UPDATE SET category = excluded.category WHERE category <> excluded.category" : "DO NOTHING"
+        let statement = try db.prepare("""
+            INSERT INTO merchant_categories (merchant_key, category) VALUES (?, ?)
+            ON CONFLICT(merchant_key) \(conflict)
+            """)
+        try statement.bind(key, at: 1)
+        try statement.bind(category.rawValue, at: 2)
+        try statement.execute()
     }
 
     private func createSchema(in db: SQLiteConnection) throws {

@@ -3,7 +3,8 @@ import SwiftUI
 struct EntryEditor: View {
     let entry: LedgerEntry?
     let suspectedDuplicate: Bool
-    let save: (LedgerEntry) async throws -> Void
+    let merchantCategories: [String: LedgerEntry.Category]
+    let save: (LedgerEntry, Bool) async throws -> Void
     let delete: (String) async throws -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
@@ -18,6 +19,9 @@ struct EntryEditor: View {
     @State private var confirmZero: Bool
     @State private var duplicateReview: LedgerEntry.DuplicateReview
     @State private var category: LedgerEntry.Category
+    @State private var categoryDraft: LedgerEntry.Category
+    @State private var choseCategory = false
+    @State private var choosingCategory = false
     @State private var isSaving = false
     @State private var confirmingDeletion = false
     @State private var errorMessage: String?
@@ -25,11 +29,13 @@ struct EntryEditor: View {
     init(
         entry: LedgerEntry?,
         suspectedDuplicate: Bool,
-        save: @escaping (LedgerEntry) async throws -> Void,
+        merchantCategories: [String: LedgerEntry.Category],
+        save: @escaping (LedgerEntry, Bool) async throws -> Void,
         delete: @escaping (String) async throws -> Void
     ) {
         self.entry = entry
         self.suspectedDuplicate = suspectedDuplicate
+        self.merchantCategories = merchantCategories
         self.save = save
         self.delete = delete
         _date = State(initialValue: entry?.date ?? .now)
@@ -42,6 +48,7 @@ struct EntryEditor: View {
         _confirmZero = State(initialValue: entry?.zeroConfirmed ?? false)
         _duplicateReview = State(initialValue: entry?.duplicateReview ?? .unreviewed)
         _category = State(initialValue: entry?.category ?? .uncategorized)
+        _categoryDraft = State(initialValue: entry?.category ?? .uncategorized)
     }
 
     private var parsedAmount: Decimal? {
@@ -63,9 +70,14 @@ struct EntryEditor: View {
                     TextField("商户", text: $merchant)
                     TextField("卡片别名", text: $card)
                     TextField("地点", text: $location)
-                    Picker("消费类别", selection: $category) {
-                        ForEach(LedgerEntry.Category.allCases, id: \.self) { category in
-                            Text(category.title).tag(category)
+                    Button {
+                        categoryDraft = category
+                        choosingCategory = true
+                    } label: {
+                        LabeledContent("消费类别") {
+                            Label(category.title, systemImage: "chevron.right")
+                                .labelStyle(.titleAndIcon)
+                                .foregroundStyle(TapPalette.azure)
                         }
                     }
                 }
@@ -113,8 +125,10 @@ struct EntryEditor: View {
             }
             .disabled(isSaving)
             .onChange(of: transit) { _, isTransit in
-                if isTransit, category == .uncategorized { category = .transport }
+                if entry == nil { suggestCategory() }
+                else if isTransit, !choseCategory, category == .uncategorized { category = .transport }
             }
+            .onChange(of: merchant) { _, _ in suggestCategory() }
             .navigationTitle(entry == nil ? "手动记一笔" : "交易详情")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -137,6 +151,10 @@ struct EntryEditor: View {
             } message: {
                 Text("删除后，这笔消费会从交易列表和消费汇总中移除。")
             }
+            .sheet(isPresented: $choosingCategory) {
+                categorySheet
+                    .presentationDragIndicator(.visible)
+            }
         }
         .interactiveDismissDisabled(isSaving)
     }
@@ -152,10 +170,69 @@ struct EntryEditor: View {
             category: category
         )
         do {
-            try await save(updated)
+            try await save(updated, choseCategory)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func suggestCategory() {
+        guard entry == nil, !choseCategory else { return }
+        let remembered = LedgerEntry.merchantKey(merchant).flatMap { merchantCategories[$0] }
+        category = remembered ?? (transit ? .transport : .uncategorized)
+    }
+
+    private var categorySheet: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(LedgerEntry.Category.allCases, id: \.self) { option in
+                        Button {
+                            categoryDraft = option
+                        } label: {
+                            HStack {
+                                Text(option.title).foregroundStyle(.primary)
+                                Spacer()
+                                if categoryDraft == option {
+                                    Image(systemName: "checkmark").foregroundStyle(TapPalette.azure)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(categoryDraft == option ? .isSelected : [])
+                    }
+                    .listRowBackground(TapPalette.surface)
+                } header: {
+                    if let merchant = LedgerEntry.clean(merchant) { Text(merchant) }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(TapPalette.ink)
+            .navigationTitle("消费类别")
+            .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .bottom) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if LedgerEntry.merchantKey(merchant) != nil {
+                        Text("保存交易后，该商户的新交易将归入「\(categoryDraft.title)」。")
+                            .font(.footnote)
+                            .foregroundStyle(TapPalette.faded)
+                    }
+                    Button {
+                        category = categoryDraft
+                        choseCategory = true
+                        choosingCategory = false
+                    } label: {
+                        Text("应用类别").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .foregroundStyle(TapPalette.ink)
+                    .controlSize(.large)
+                }
+                .padding()
+                .background(TapPalette.ink)
+            }
         }
     }
 

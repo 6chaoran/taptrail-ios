@@ -8,6 +8,7 @@ final class LedgerModel {
     private var backupRequested = false
     private(set) var entries: [LedgerEntry] = []
     private(set) var suspectedIDs: Set<String> = []
+    private(set) var merchantCategories: [String: LedgerEntry.Category] = [:]
     private(set) var folderName: String?
     private(set) var lastBackup: Date?
     private(set) var backupError: String?
@@ -34,11 +35,11 @@ final class LedgerModel {
         if folderName != nil { await backup() }
     }
 
-    func save(_ entry: LedgerEntry, editing: Bool) async throws {
+    func save(_ entry: LedgerEntry, editing: Bool, learnCategory: Bool) async throws {
         try await Task.detached {
             let store = try LedgerStore.local()
-            if editing { try store.update(entry) }
-            else { _ = try store.capture(entry) }
+            if editing { try store.update(entry, learnCategory: learnCategory) }
+            else { _ = try store.capture(entry, learnCategory: learnCategory) }
         }.value
         await reloadEntries()
         Task { await backup() }
@@ -99,14 +100,16 @@ final class LedgerModel {
         readGeneration += 1
         let generation = readGeneration
         let result = await Task.detached {
-            let entries = try LedgerStore.local().entries()
-            return (entries, LedgerEntry.suspectedDuplicates(in: entries))
+            let store = try LedgerStore.local()
+            let entries = try store.entries()
+            return (entries, LedgerEntry.suspectedDuplicates(in: entries), try store.merchantCategories())
         }.result
         guard generation == readGeneration else { return }
         switch result {
-        case .success(let (entries, suspected)):
+        case .success(let (entries, suspected, categories)):
             self.entries = entries
             suspectedIDs = suspected
+            merchantCategories = categories
         case .failure(let error):
             errorMessage = error.localizedDescription
         }

@@ -7,6 +7,7 @@ struct SpendingSummaryView: View {
     @State private var start = Date.now
     @State private var end = Date.now
     @State private var category: LedgerEntry.Category?
+    @State private var selectedCurrency: String?
 
     private enum Period: String, CaseIterable {
         case thisMonth = "本月"
@@ -58,11 +59,16 @@ struct SpendingSummaryView: View {
                     Text("这段时间暂无已入账消费").foregroundStyle(.secondary)
                 } else {
                     ForEach(report.totals) { total in
-                        LabeledContent(total.currency) { amount(total) }
+                        LabeledContent(total.currency) {
+                            Text(total.amount.formatted(.currency(code: total.currency)))
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(TapPalette.azure)
+                                .monospacedDigit()
+                        }
                     }
                 }
             } header: {
-                Text("消费合计")
+                Text("净消费")
             } footer: {
                 if report.pendingCount > 0 {
                     Text("有 \(report.pendingCount) 笔待处理。合计按已入账金额计算，退款以负数扣减。")
@@ -71,17 +77,18 @@ struct SpendingSummaryView: View {
                 }
             }
 
-            if category == nil, !report.categories.isEmpty {
-                Section("类别明细") {
-                    ForEach(report.categories) { group in
-                        LabeledContent(group.category.title) {
-                            VStack(alignment: .trailing, spacing: 3) {
-                                ForEach(group.totals) { total in
-                                    amount(total)
-                                }
-                            }
+            let currencies = report.totals.map(\.currency)
+            if let currency = currencies.contains(selectedCurrency ?? "") ? selectedCurrency : currencies.first {
+                Section("按类别") {
+                    if currencies.count > 1 {
+                        Picker("图表币种", selection: Binding(
+                            get: { currency }, set: { selectedCurrency = $0 }
+                        )) {
+                            ForEach(currencies, id: \.self) { Text($0).tag($0) }
                         }
                     }
+                    categoryChart(report.rankedCategories(currency: currency), currency: currency)
+                        .listRowBackground(TapPalette.surface)
                 }
             }
         }
@@ -91,9 +98,43 @@ struct SpendingSummaryView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func amount(_ total: SpendingSummary.Total) -> some View {
-        Text(total.amount.formatted(.currency(code: total.currency)))
-            .foregroundStyle(TapPalette.mint)
-            .monospacedDigit()
+    private func categoryChart(_ rows: [SpendingSummary.RankedCategory], currency: String) -> some View {
+        let upper = NSDecimalNumber(decimal: max(0, rows.first?.amount ?? 0)).doubleValue
+        let lower = NSDecimalNumber(decimal: min(0, rows.last?.amount ?? 0)).doubleValue
+        let span = upper - lower
+        return VStack(alignment: .leading, spacing: 16) {
+            ForEach(rows) { row in
+                let amount = row.amount.formatted(.currency(code: currency))
+                let value = NSDecimalNumber(decimal: row.amount).doubleValue
+                VStack(spacing: 7) {
+                    LabeledContent(row.category.title) {
+                        Text(amount).foregroundStyle(.primary).monospacedDigit()
+                    }
+                    if span > 0 {
+                        GeometryReader { geometry in
+                            let scale = geometry.size.width / span
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(TapPalette.ink)
+                                Capsule()
+                                    .fill(value < 0 ? TapPalette.faded : TapPalette.azure)
+                                    .frame(width: abs(value) * scale)
+                                    .offset(x: (min(value, 0) - lower) * scale)
+                                if lower < 0, upper > 0 {
+                                    Rectangle().fill(TapPalette.faded.opacity(0.6))
+                                        .frame(width: 1)
+                                        .offset(x: -lower * scale)
+                                }
+                            }
+                        }
+                        .frame(height: 8)
+                        .accessibilityHidden(true)
+                    }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(row.category.title)
+                .accessibilityValue(amount)
+            }
+        }
+        .padding(.vertical, 5)
     }
 }

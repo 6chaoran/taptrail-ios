@@ -13,6 +13,8 @@ final class LedgerModel {
     private(set) var backupError: String?
     private(set) var lastCapture: Date?
     private(set) var lastAttempt: Date?
+    private(set) var lastShortcutTransactionTime: Date?
+    private(set) var lastShortcutTimeSource: CapturedPaymentTime.Source?
     private(set) var lastCaptureError: String?
     private(set) var backupBusy = false
     var errorMessage: String?
@@ -23,6 +25,9 @@ final class LedgerModel {
         let defaults = UserDefaults.standard
         lastCapture = defaults.object(forKey: "lastShortcutSuccess") as? Date
         lastAttempt = defaults.object(forKey: "lastShortcutAttempt") as? Date
+        lastShortcutTransactionTime = defaults.object(forKey: "lastShortcutTransactionTime") as? Date
+        lastShortcutTimeSource = defaults.string(forKey: "lastShortcutTimeSource")
+            .flatMap(CapturedPaymentTime.Source.init(rawValue:))
         lastCaptureError = defaults.string(forKey: "lastShortcutError")
         folderName = await drive.folderName
         lastBackup = await drive.lastBackup

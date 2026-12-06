@@ -18,6 +18,7 @@
 		A972000000000000000000D1 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A9720000000000000000006D; };
 		A972000000000000000000D2 /* SpendingSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9720000000000000000006E; };
 		A972000000000000000000D3 /* SpendingSummaryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9720000000000000000006F; };
+		A972000000000000000000D4 /* CapturedPaymentTime.swift in Sources */ = {isa = PBXBuildFile; fileRef = A97200000000000000000070; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -33,6 +34,7 @@
 		A9720000000000000000006D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Assets.xcassets"; sourceTree = "<group>"; };
 		A9720000000000000000006E /* SpendingSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/SpendingSummary.swift"; sourceTree = "<group>"; };
 		A9720000000000000000006F /* SpendingSummaryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "UI/SpendingSummaryView.swift"; sourceTree = "<group>"; };
+		A97200000000000000000070 /* CapturedPaymentTime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/CapturedPaymentTime.swift"; sourceTree = "<group>"; };
 		A97200000000000000000004 /* TapTrail.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TapTrail.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -52,6 +54,7 @@
 				A9720000000000000000006C /* UI/SettingsView.swift */,
 				A9720000000000000000006E /* Core/SpendingSummary.swift */,
 				A9720000000000000000006F /* UI/SpendingSummaryView.swift */,
+				A97200000000000000000070 /* Core/CapturedPaymentTime.swift */,
 				A9720000000000000000006D /* Assets.xcassets */,
 			);
 			path = TapTrail;
@@ -76,6 +79,7 @@
 				A972000000000000000000D0 /* SettingsView.swift */,
 				A972000000000000000000D2 /* SpendingSummary.swift */,
 				A972000000000000000000D3 /* SpendingSummaryView.swift */,
+				A972000000000000000000D4 /* CapturedPaymentTime.swift */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -153,14 +157,14 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "滴账";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", );
-				MARKETING_VERSION = 0.2.0;
+				MARKETING_VERSION = 0.2.1;
 				OTHER_LDFLAGS = ("$(inherited)", "-lsqlite3", );
 				PRODUCT_BUNDLE_IDENTIFIER = app.taptrail.ledger;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -175,14 +179,14 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "滴账";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", );
-				MARKETING_VERSION = 0.2.0;
+				MARKETING_VERSION = 0.2.1;
 				OTHER_LDFLAGS = ("$(inherited)", "-lsqlite3", );
 				PRODUCT_BUNDLE_IDENTIFIER = app.taptrail.ledger;
 				PRODUCT_NAME = "$(TARGET_NAME)";

@@ -78,6 +78,12 @@ struct SettingsView: View {
                 Section("快捷指令") {
                     LabeledContent("最近一次收到动作", value: formatted(model.lastAttempt))
                     LabeledContent("最近一次保存", value: formatted(model.lastCapture))
+                    if let date = model.lastShortcutTransactionTime {
+                        LabeledContent("最近写入的交易时间", value: formatted(date))
+                    }
+                    if let source = model.lastShortcutTimeSource {
+                        LabeledContent("交易时间来源", value: source.title)
+                    }
                     if let error = model.lastCaptureError {
                         Text(error).font(.footnote).foregroundStyle(TapPalette.amber)
                     }

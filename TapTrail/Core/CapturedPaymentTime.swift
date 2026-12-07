@@ -1,7 +1,7 @@
 import Foundation
 
 struct CapturedPaymentTime: Equatable {
-    enum Source: String {
+    enum Source: String, Codable, Sendable {
         case iso8601, shortcutDate, correctedAMPM, received, existing
 
         var title: String {

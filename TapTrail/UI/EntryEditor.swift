@@ -98,6 +98,8 @@ struct EntryEditor: View {
                         Text("请输入有效金额和币种代码，例如 12.50 和 SGD。")
                     } else if transit && (parsedAmount == nil || (parsedAmount == .zero && !confirmZero)) {
                         Text("这笔交通交易会先保留为待结算。账单出金额后，可以回来补填。")
+                    } else if !transit, entry?.isPossibleTransit == true {
+                        Text("快捷指令缺少商户和有效金额。若你确认这是交通交易，请开启「交通交易」。")
                     }
                 }
                 if suspectedDuplicate || entry?.duplicateReview == .exclude || entry?.duplicateReview == .keep {

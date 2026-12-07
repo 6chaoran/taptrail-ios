@@ -87,6 +87,7 @@ struct SettingsView: View {
                     if let error = model.lastCaptureError {
                         Text(error).font(.footnote).foregroundStyle(TapPalette.amber)
                     }
+                    NavigationLink("接收记录") { ShortcutHistoryView() }
                 }
                 Section {
                     Button {
@@ -144,6 +145,68 @@ struct SettingsView: View {
             currency = code
             currencyDraft = code
         }
+    }
+}
+
+private struct ShortcutHistoryView: View {
+    @Environment(\.calendar) private var calendar
+    @State private var history: [ShortcutCaptureLog]?
+    @State private var failed = false
+
+    var body: some View {
+        List {
+            if let history, !history.isEmpty {
+                Section {
+                    ForEach(history) { event in
+                        DisclosureGroup {
+                            LabeledContent("交易时间", value: event.transactionTime.map(formatted) ?? "未收到有效时间")
+                            LabeledContent("时间来源", value: event.timeSource.title)
+                            LabeledContent("收到的字段", value: event.inputs.isEmpty ? "无" : event.inputs.map(\.title).joined(separator: "、"))
+                            LabeledContent("交通线索", value: event.transitEvidence.title)
+                            if let runID = event.runID {
+                                LabeledContent("调试运行 ID") {
+                                    Text(runID.uuidString).font(.caption.monospaced()).textSelection(.enabled)
+                                }
+                            }
+                            if let failure = event.failure {
+                                Text(failure).foregroundStyle(TapPalette.amber)
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(event.outcome.title)
+                                Text(formatted(event.receivedAt)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } footer: {
+                    Text("仅在本机保留最近 \(ShortcutCaptureLog.retentionLimit) 次调用的时间、字段是否存在及处理结果。")
+                }
+            } else if failed {
+                ContentUnavailableView("无法读取接收记录", systemImage: "exclamationmark.circle")
+            } else if history != nil {
+                ContentUnavailableView("暂无接收记录", systemImage: "clock")
+            } else {
+                ProgressView()
+            }
+        }
+        .navigationTitle("接收记录")
+        .task { await load() }
+        .refreshable { await load() }
+    }
+
+    private func load() async {
+        do {
+            history = try await Task.detached { try LedgerStore.local().captureHistory() }.value
+            failed = false
+        } catch {
+            history = nil
+            failed = true
+        }
+    }
+
+    private func formatted(_ date: Date) -> String {
+        date.formatted(.dateTime.year().month(.abbreviated).day().hour().minute().second()
+            .secondFraction(.fractional(3)).using(calendar))
     }
 }
 

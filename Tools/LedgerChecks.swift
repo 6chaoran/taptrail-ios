@@ -80,6 +80,8 @@ enum LedgerChecks {
         try checkMerchantCategories(in: root)
         try checkSpendingSummary()
         try checkCapturedPaymentTimes()
+        try await checkTransitCaptures(in: root)
+        try checkCaptureHistory(in: root)
 
         let concurrent = LedgerStore(url: root.appendingPathComponent("concurrent.sqlite"))
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -91,7 +93,94 @@ enum LedgerChecks {
             try await group.waitForAll()
         }
         try require(try concurrent.entries().count == 16, "Concurrent writes keep all distinct payments and deduplicate retries")
-        print("Passed ledger checks for capture, merchant categories, migration, backups, deletion, time zones, and spending totals.")
+        print("Passed ledger checks for capture, transit replays, capture history, categories, migration, backups, deletion, time zones, and spending totals.")
+    }
+
+    private static func checkTransitCaptures(in root: URL) async throws {
+        let store = LedgerStore(url: root.appendingPathComponent("transit.sqlite"))
+        let formatter = ISO8601DateFormatter()
+        let tapIn = formatter.date(from: "2026-12-07T06:55:18+08:00")!
+        let tapOut = formatter.date(from: "2026-12-07T07:21:42+08:00")!
+        let rounded = formatter.date(from: "2026-12-07T07:22:00+08:00")!
+
+        @Sendable func tap(_ date: Date, card: String? = nil, merchant: String? = nil, transit: Bool = false) -> LedgerEntry {
+            LedgerEntry(date: date, card: card, merchant: merchant, amount: nil, currency: "SGD",
+                        location: nil, isTransit: transit, source: .shortcut)
+        }
+
+        let time = CapturedPaymentTime(date: tapIn, source: .shortcutDate)
+        let incoming = tap(tapIn)
+        try require(incoming.isPossibleTransit && incoming.status == .needsAmount, "Blank merchant and fare suggest transit without confirming it")
+        try require(!tap(tapIn, merchant: "Cafe").isPossibleTransit, "An ordinary merchant with a missing amount is not a transit clue")
+        try require(tap(tapIn, merchant: "MRT", transit: true).status == .transitPending, "Confirmed MRT stays pending")
+
+        let outcomes = try await withThrowingTaskGroup(of: ShortcutCaptureLog.Outcome.self) { group in
+            for _ in 0..<8 {
+                group.addTask { try store.captureShortcut(tap(tapIn), time: time, hasExplicitID: false).outcome }
+            }
+            var outcomes: [ShortcutCaptureLog.Outcome] = []
+            for try await outcome in group { outcomes.append(outcome) }
+            return outcomes
+        }
+        try require(outcomes.filter { $0 == .inserted }.count == 1 && outcomes.filter { $0 == .matchedReplay }.count == 7,
+                    "Concurrent deliveries with the same original timestamp yield one row")
+        let initial = try store.captureShortcut(incoming, time: time, hasExplicitID: false).entry
+        let corrected = LedgerEntry(id: initial.id, date: initial.date, card: initial.card, merchant: "MRT",
+                                    amount: 2, currency: "SGD", location: nil, isTransit: true, source: .shortcut)
+        try store.update(corrected)
+        try require(try store.captureShortcut(tap(tapIn), time: time, hasExplicitID: false).entry == corrected,
+                    "An exact replay preserves a fare and merchant entered after capture")
+
+        let exit = try store.captureShortcut(tap(tapOut), time: .init(date: tapOut, source: .iso8601), hasExplicitID: false)
+        let otherCard = try store.captureShortcut(tap(tapIn, card: "Other card"), time: time, hasExplicitID: false)
+        try require(exit.outcome == .inserted && otherCard.outcome == .inserted, "Different tap times or payment fields stay separate")
+
+        let minuteOnly = CapturedPaymentTime(date: rounded, source: .shortcutDate)
+        let roundedFirst = try store.captureShortcut(tap(rounded), time: minuteOnly, hasExplicitID: false)
+        let roundedSecond = try store.captureShortcut(tap(rounded), time: minuteOnly, hasExplicitID: false)
+        try require(roundedFirst.entry.id != roundedSecond.entry.id, "Minute-aligned data goes to review")
+        try require(try LedgerEntry.suspectedDuplicates(in: store.entries()) == [roundedFirst.entry.id, roundedSecond.entry.id],
+                    "Existing exact matches among pending taps get duplicate review")
+
+        let fallback = CapturedPaymentTime(date: tapIn, source: .received)
+        let fallbackFirst = try store.captureShortcut(tap(tapIn), time: fallback, hasExplicitID: false)
+        let fallbackSecond = try store.captureShortcut(tap(tapIn), time: fallback, hasExplicitID: false)
+        try require(fallbackFirst.entry.id != fallbackSecond.entry.id, "Receipt-time fallback is not a replay key")
+        let explicit = try store.captureShortcut(incoming, time: time, hasExplicitID: true)
+        try require(explicit.entry.id == incoming.id && explicit.outcome == .inserted, "Explicit Record ID takes precedence")
+        try require(try store.captureShortcut(incoming, time: time, hasExplicitID: true).outcome == .reusedID,
+                    "A repeated explicit Record ID reports reuse")
+
+        try store.delete(id: initial.id)
+        do {
+            _ = try store.captureShortcut(tap(tapIn), time: time, hasExplicitID: false)
+            throw CheckFailure(message: "A repeated delivery recreated a deleted tap")
+        } catch LedgerError.deletedRecord {}
+    }
+
+    private static func checkCaptureHistory(in root: URL) throws {
+        let store = LedgerStore(url: root.appendingPathComponent("history.sqlite"))
+        try require(try store.captureHistory().isEmpty, "An install with no captures starts with empty history")
+        let runID = UUID()
+        let base = Date(timeIntervalSince1970: 1_790_000_000)
+        for offset in 0...ShortcutCaptureLog.retentionLimit {
+            var event = ShortcutCaptureLog(id: UUID(), runID: runID, receivedAt: base.addingTimeInterval(Double(offset)),
+                                          transactionTime: base, timeSource: .shortcutDate, inputs: [.date],
+                                          transitEvidence: .missingMerchantAndFare)
+            try store.saveCaptureLog(event)
+            event.outcome = .matchedReplay
+            try store.saveCaptureLog(event)
+        }
+        let events = try store.captureHistory()
+        try require(events.count == ShortcutCaptureLog.retentionLimit && events.last?.receivedAt == base.addingTimeInterval(1),
+                    "History keeps the latest invocations, counting each once")
+        try require(events.allSatisfy { $0.runID == runID && $0.outcome == .matchedReplay && $0.inputs == [.date] },
+                    "History retains the run ID, present fields, and final result")
+        let snapshot = root.appendingPathComponent("history-backup.sqlite")
+        try store.snapshot(to: snapshot)
+        let restored = LedgerStore(url: root.appendingPathComponent("history-restored.sqlite"))
+        _ = try restored.restore(from: snapshot)
+        try require(try restored.captureHistory().isEmpty, "Capture diagnostics stay out of ledger backups")
     }
 
     private static func checkLegacyLedger(at url: URL, andRestoreTo destination: LedgerStore) throws {

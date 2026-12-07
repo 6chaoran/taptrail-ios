@@ -73,6 +73,11 @@ struct LedgerEntry: Identifiable, Equatable, Sendable {
         return amount == .zero && !zeroConfirmed ? .needsZeroConfirmation : .posted
     }
 
+    var isPossibleTransit: Bool {
+        source == .shortcut && !isTransit && merchant == nil &&
+            (amount == nil || (amount == .zero && !zeroConfirmed))
+    }
+
     init(
         id: String = UUID().uuidString,
         date: Date = .now,
@@ -110,8 +115,16 @@ struct LedgerEntry: Identifiable, Equatable, Sendable {
         }
 
         var previous: [Payment: LedgerEntry] = [:]
+        var pendingMatches: [ShortcutReplayKey: String] = [:]
         var suspected: Set<String> = []
         for entry in entries.sorted(by: { $0.date < $1.date }) {
+            if entry.duplicateReview == .unreviewed, let key = ShortcutReplayKey(entry) {
+                if let match = pendingMatches[key] {
+                    suspected.insert(match)
+                    suspected.insert(entry.id)
+                }
+                pendingMatches[key] = entry.id
+            }
             guard entry.source == .shortcut, !entry.isTransit, entry.status == .posted,
                   entry.duplicateReview == .unreviewed, let merchant = entry.merchant,
                   let card = entry.card, let amount = entry.amount, let currency = entry.currency else { continue }

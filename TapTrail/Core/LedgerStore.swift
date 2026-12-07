@@ -33,21 +33,34 @@ struct LedgerStore: Sendable {
 
     /// Returns the inserted row, or the existing row when a shortcut retries the same request.
     func capture(_ entry: LedgerEntry, learnCategory: Bool = false) throws -> LedgerEntry {
+        try capture(entry, learnCategory: learnCategory, replayID: nil).entry
+    }
+
+    func captureShortcut(_ entry: LedgerEntry, time: CapturedPaymentTime, hasExplicitID: Bool) throws
+        -> (entry: LedgerEntry, outcome: ShortcutCaptureLog.Outcome) {
+        let replayID = hasExplicitID ? nil : ShortcutReplayKey(entry)?.recordID(for: time)
+        return try capture(entry, learnCategory: false, replayID: replayID)
+    }
+
+    private func capture(_ entry: LedgerEntry, learnCategory: Bool, replayID: String?) throws
+        -> (entry: LedgerEntry, outcome: ShortcutCaptureLog.Outcome) {
         let db = try open()
         return try db.transaction {
             var recorded = entry
+            let id = replayID ?? entry.id
             let key = LedgerEntry.merchantKey(entry.merchant)
             if let key, !learnCategory, let category = try merchantCategory(for: key, in: db) {
                 recorded = entry.categorized(as: category)
             }
-            let inserted = try insert(recorded, into: db)
+            let inserted = try insert(recorded, into: db, overridingID: replayID)
             if inserted > 0, learnCategory, let key {
                 try saveMerchantCategory(entry.category, for: key, overwrite: true, in: db)
             }
             let query = try db.prepare("SELECT \(Self.columns) FROM ledger WHERE id = ?")
-            try query.bind(entry.id, at: 1)
+            try query.bind(id, at: 1)
             guard try query.next() else { throw LedgerError.deletedRecord }
-            return try readEntry(from: query)
+            let reuse: ShortcutCaptureLog.Outcome = replayID == nil ? .reusedID : .matchedReplay
+            return (try readEntry(from: query), inserted > 0 ? .inserted : reuse)
         }
     }
 
@@ -241,16 +254,17 @@ struct LedgerStore: Sendable {
     }
 
     @discardableResult
-    private func insert(_ entry: LedgerEntry, into db: SQLiteConnection) throws -> Int {
+    private func insert(_ entry: LedgerEntry, into db: SQLiteConnection, overridingID: String? = nil) throws -> Int {
+        let id = overridingID ?? entry.id
         let statement = try db.prepare("""
             INSERT INTO ledger (\(Self.columns))
             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             WHERE NOT EXISTS (SELECT 1 FROM deleted_ledger WHERE id = ?)
             ON CONFLICT(id) DO NOTHING
             """)
-        try statement.bind(entry.id, at: 1)
+        try statement.bind(id, at: 1)
         try bindFields(entry, to: statement, startingAt: 2)
-        try statement.bind(entry.id, at: 13)
+        try statement.bind(id, at: 13)
         try statement.execute()
         return db.changes
     }
@@ -317,6 +331,58 @@ struct LedgerStore: Sendable {
             source: source, duplicateReview: duplicateReview,
             category: query.text(at: 11).flatMap(LedgerEntry.Category.init(rawValue:))
         )
+    }
+}
+
+extension LedgerStore {
+    private var captureLogURL: URL { url.deletingPathExtension().appendingPathExtension("captures.sqlite") }
+
+    func saveCaptureLog(_ event: ShortcutCaptureLog) throws {
+        var logURL = captureLogURL
+        let db = try SQLiteConnection(url: logURL, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        #if os(iOS)
+        var attributes = URLResourceValues()
+        attributes.isExcludedFromBackup = true
+        try? logURL.setResourceValues(attributes)
+        #endif
+        let data = try JSONEncoder().encode(event)
+        try db.transaction {
+            try db.execute("""
+                CREATE TABLE IF NOT EXISTS capture_log (
+                    id TEXT PRIMARY KEY NOT NULL, received REAL NOT NULL, details TEXT NOT NULL
+                )
+                """)
+            let statement = try db.prepare("""
+                INSERT INTO capture_log VALUES (?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET details = excluded.details
+                """)
+            try statement.bind(event.id.uuidString, at: 1)
+            try statement.bind(event.receivedAt.timeIntervalSince1970, at: 2)
+            try statement.bind(String(decoding: data, as: UTF8.self), at: 3)
+            try statement.execute()
+            try db.execute("""
+                DELETE FROM capture_log WHERE id IN (
+                    SELECT id FROM capture_log ORDER BY received DESC, id LIMIT -1 OFFSET \(ShortcutCaptureLog.retentionLimit)
+                )
+                """)
+        }
+    }
+
+    func captureHistory() throws -> [ShortcutCaptureLog] {
+        guard FileManager.default.fileExists(atPath: captureLogURL.path) else { return [] }
+        let db = try SQLiteConnection(url: captureLogURL, flags: SQLITE_OPEN_READONLY)
+        guard try db.string("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'capture_log'") != nil else {
+            return []
+        }
+        let query = try db.prepare("SELECT details FROM capture_log ORDER BY received DESC, id")
+        let decoder = JSONDecoder()
+        var events: [ShortcutCaptureLog] = []
+        while try query.next() {
+            if let details = query.text(at: 0), let event = try? decoder.decode(ShortcutCaptureLog.self, from: Data(details.utf8)) {
+                events.append(event)
+            }
+        }
+        return events
     }
 }
 

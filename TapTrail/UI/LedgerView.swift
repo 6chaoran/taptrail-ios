@@ -223,7 +223,11 @@ struct LedgerView: View {
             }
             if status != .posted {
                 Text(status.title).font(.caption.weight(.medium)).foregroundStyle(TapPalette.amber)
-            } else if model.suspectedIDs.contains(entry.id) {
+            }
+            if entry.isPossibleTransit && status != .excludedDuplicate {
+                Text("可能是交通").font(.caption).foregroundStyle(TapPalette.faded)
+            }
+            if model.suspectedIDs.contains(entry.id) {
                 Text("疑似重复").font(.caption.weight(.medium)).foregroundStyle(TapPalette.amber)
             }
             Text(entry.date, format: .dateTime.hour().minute().using(calendar))

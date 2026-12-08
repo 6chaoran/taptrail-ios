@@ -1,6 +1,24 @@
 import CryptoKit
 import Foundation
 
+struct TransitTap: Hashable {
+    static let duplicateWindow: TimeInterval = 5
+
+    private let card: String?
+    private let merchant: String?
+    private let currency: String?
+
+    init?(_ entry: LedgerEntry) {
+        guard entry.duplicateReview == .unreviewed, entry.source == .shortcut,
+              entry.status == .transitPending || (entry.isPossibleTransit && entry.category == .uncategorized) else {
+            return nil
+        }
+        card = entry.card?.lowercased()
+        merchant = LedgerEntry.merchantKey(entry.merchant)
+        currency = entry.currency
+    }
+}
+
 /// Pending shortcut captures with identical original payment data may be repeat deliveries.
 struct ShortcutReplayKey: Hashable {
     private let fields: [String?]
@@ -55,7 +73,7 @@ struct ShortcutCaptureLog: Codable, Identifiable, Sendable {
     }
 
     enum Outcome: String, Codable, Sendable {
-        case received, inserted, reusedID, matchedReplay, failed
+        case received, inserted, reusedID, matchedReplay, mergedTransit, failed
 
         var title: String {
             switch self {
@@ -63,6 +81,7 @@ struct ShortcutCaptureLog: Codable, Identifiable, Sendable {
             case .inserted: "已新增记录"
             case .reusedID: "已按记录 ID 复用"
             case .matchedReplay: "已复用重复送达的交易"
+            case .mergedTransit: "已合并 5 秒内的重复交通记录"
             case .failed: "保存失败"
             }
         }

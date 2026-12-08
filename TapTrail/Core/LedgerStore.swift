@@ -4,7 +4,7 @@ import SQLite3
 struct LedgerStore: Sendable {
     let url: URL
     private static let applicationID: Int64 = 1_414_817_108
-    private static let schemaVersion: Int64 = 3
+    private static let schemaVersion: Int64 = 4
     private static let legacyColumns = "id, date, card, merchant, amount, currency, location, transit, zero_confirmed, source, duplicate_review"
     private static let columns = "\(legacyColumns), category"
 
@@ -33,35 +33,51 @@ struct LedgerStore: Sendable {
 
     /// Returns the inserted row, or the existing row when a shortcut retries the same request.
     func capture(_ entry: LedgerEntry, learnCategory: Bool = false) throws -> LedgerEntry {
-        try capture(entry, learnCategory: learnCategory, replayID: nil).entry
+        let db = try open()
+        return try db.transaction { try saveCapture(entry, id: entry.id, learnCategory: learnCategory, in: db).entry }
     }
 
     func captureShortcut(_ entry: LedgerEntry, time: CapturedPaymentTime, hasExplicitID: Bool) throws
         -> (entry: LedgerEntry, outcome: ShortcutCaptureLog.Outcome) {
         let replayID = hasExplicitID ? nil : ShortcutReplayKey(entry)?.recordID(for: time)
-        return try capture(entry, learnCategory: false, replayID: replayID)
-    }
-
-    private func capture(_ entry: LedgerEntry, learnCategory: Bool, replayID: String?) throws
-        -> (entry: LedgerEntry, outcome: ShortcutCaptureLog.Outcome) {
+        let id = replayID ?? entry.id
         let db = try open()
         return try db.transaction {
-            var recorded = entry
-            let id = replayID ?? entry.id
-            let key = LedgerEntry.merchantKey(entry.merchant)
-            if let key, !learnCategory, let category = try merchantCategory(for: key, in: db) {
-                recorded = entry.categorized(as: category)
+            let tap = TransitTap(entry)
+            if let retainedID = try retainedTransitID(for: id, in: db) {
+                guard let retained = try readEntry(id: retainedID, in: db) else { throw LedgerError.deletedRecord }
+                return (retained, .mergedTransit)
             }
-            let inserted = try insert(recorded, into: db, overridingID: replayID)
-            if inserted > 0, learnCategory, let key {
-                try saveMerchantCategory(entry.category, for: key, overwrite: true, in: db)
+            if let existing = try readEntry(id: id, in: db) {
+                if replayID != nil, let tap, tap == TransitTap(existing), !existing.isTransit {
+                    return (try markAsTransit(existing, in: db), .mergedTransit)
+                }
+                return (existing, replayID == nil ? .reusedID : .matchedReplay)
             }
-            let query = try db.prepare("SELECT \(Self.columns) FROM ledger WHERE id = ?")
-            try query.bind(id, at: 1)
-            guard try query.next() else { throw LedgerError.deletedRecord }
-            let reuse: ShortcutCaptureLog.Outcome = replayID == nil ? .reusedID : .matchedReplay
-            return (try readEntry(from: query), inserted > 0 ? .inserted : reuse)
+            guard try !isDeleted(id, in: db) else { throw LedgerError.deletedRecord }
+            if let tap, let retained = try matchingTransitTap(tap, near: entry.date, in: db) {
+                if hasExplicitID || replayID != nil {
+                    try saveTransitReplay(id: id, retainedID: retained.id, in: db)
+                }
+                return (try markAsTransit(retained, in: db), .mergedTransit)
+            }
+            return try saveCapture(entry, id: id, learnCategory: false, in: db)
         }
+    }
+
+    private func saveCapture(_ entry: LedgerEntry, id: String, learnCategory: Bool, in db: SQLiteConnection) throws
+        -> (entry: LedgerEntry, outcome: ShortcutCaptureLog.Outcome) {
+        var recorded = entry
+        let key = LedgerEntry.merchantKey(entry.merchant)
+        if let key, !learnCategory, let category = try merchantCategory(for: key, in: db) {
+            recorded = entry.categorized(as: category)
+        }
+        let inserted = try insert(recorded, into: db, overridingID: id)
+        if inserted > 0, learnCategory, let key {
+            try saveMerchantCategory(entry.category, for: key, overwrite: true, in: db)
+        }
+        guard let saved = try readEntry(id: id, in: db) else { throw LedgerError.deletedRecord }
+        return (saved, inserted > 0 ? .inserted : .reusedID)
     }
 
     func update(_ entry: LedgerEntry, learnCategory: Bool = false) throws {
@@ -116,6 +132,7 @@ struct LedgerStore: Sendable {
         let records = try readEntries(from: source, hasCategories: version >= 2)
         let deletedIDs = version >= 2 ? try readDeletedIDs(from: source) : []
         let merchantRules = version >= 3 ? try readMerchantCategories(from: source) : nil
+        let transitReplays = version >= 4 ? try readTransitReplays(from: source) : [:]
         let db = try open()
         return try db.transaction {
             var removed = 0
@@ -125,6 +142,12 @@ struct LedgerStore: Sendable {
             var imported = 0
             for entry in records {
                 imported += try insert(entry, into: db)
+            }
+            for (id, retainedID) in transitReplays {
+                try saveTransitReplay(id: id, retainedID: retainedID, in: db)
+            }
+            if version < 4 {
+                removed += try removeDuplicateTransitTaps(in: db)
             }
             if let merchantRules {
                 for (key, category) in merchantRules {
@@ -177,6 +200,19 @@ struct LedgerStore: Sendable {
                         PRAGMA user_version = 3;
                         """)
                     try seedMerchantCategories(in: db)
+                    fallthrough
+                case 3:
+                    guard try db.integer("PRAGMA application_id") == Self.applicationID else {
+                        throw LedgerError.invalidBackup
+                    }
+                    try db.execute("""
+                        CREATE TABLE transit_replays (id TEXT PRIMARY KEY NOT NULL, retained_id TEXT NOT NULL);
+                        CREATE TRIGGER transit_replay_insert AFTER INSERT ON transit_replays
+                        BEGIN UPDATE metadata SET revision = revision + 1 WHERE id = 1; END;
+                        UPDATE metadata SET revision = revision + 1 WHERE id = 1 AND revision > 0;
+                        PRAGMA user_version = 4;
+                        """)
+                    _ = try removeDuplicateTransitTaps(in: db)
                 default:
                     break
                 }
@@ -260,11 +296,13 @@ struct LedgerStore: Sendable {
             INSERT INTO ledger (\(Self.columns))
             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             WHERE NOT EXISTS (SELECT 1 FROM deleted_ledger WHERE id = ?)
+                AND NOT EXISTS (SELECT 1 FROM transit_replays WHERE id = ?)
             ON CONFLICT(id) DO NOTHING
             """)
         try statement.bind(id, at: 1)
         try bindFields(entry, to: statement, startingAt: 2)
         try statement.bind(id, at: 13)
+        try statement.bind(id, at: 14)
         try statement.execute()
         return db.changes
     }
@@ -287,6 +325,108 @@ struct LedgerStore: Sendable {
             ids.append(id)
         }
         return ids
+    }
+
+    private func readEntry(id: String, in db: SQLiteConnection) throws -> LedgerEntry? {
+        let query = try db.prepare("SELECT \(Self.columns) FROM ledger WHERE id = ?")
+        try query.bind(id, at: 1)
+        return try query.next() ? readEntry(from: query) : nil
+    }
+
+    private func isDeleted(_ id: String, in db: SQLiteConnection) throws -> Bool {
+        let query = try db.prepare("SELECT 1 FROM deleted_ledger WHERE id = ?")
+        try query.bind(id, at: 1)
+        return try query.next()
+    }
+
+    private func matchingTransitTap(_ tap: TransitTap, near date: Date, in db: SQLiteConnection) throws -> LedgerEntry? {
+        let query = try db.prepare("""
+            SELECT \(Self.columns) FROM ledger
+            WHERE date BETWEEN ? AND ? AND source = 'shortcut' AND duplicate_review = 0
+            ORDER BY rowid
+            """)
+        try query.bind(date.addingTimeInterval(-TransitTap.duplicateWindow).timeIntervalSince1970, at: 1)
+        try query.bind(date.addingTimeInterval(TransitTap.duplicateWindow).timeIntervalSince1970, at: 2)
+        while try query.next() {
+            let candidate = try readEntry(from: query)
+            if TransitTap(candidate) == tap { return candidate }
+        }
+        return nil
+    }
+
+    private func markAsTransit(_ entry: LedgerEntry, in db: SQLiteConnection) throws -> LedgerEntry {
+        guard !entry.isTransit else { return entry }
+        let update = try db.prepare("UPDATE ledger SET transit = 1, category = ? WHERE id = ?")
+        try update.bind(LedgerEntry.Category.transport.rawValue, at: 1)
+        try update.bind(entry.id, at: 2)
+        try update.execute()
+        guard let updated = try readEntry(id: entry.id, in: db) else { throw LedgerError.invalidRecord }
+        return updated
+    }
+
+    private func removeDuplicateTransitTaps(in db: SQLiteConnection) throws -> Int {
+        let query = try db.prepare("""
+            SELECT \(Self.columns) FROM ledger
+            WHERE source = 'shortcut' AND duplicate_review = 0 AND zero_confirmed = 0
+                AND (merchant IS NULL OR transit = 1)
+            ORDER BY date, rowid
+            """)
+        var retainedByTap: [TransitTap: LedgerEntry] = [:]
+        var duplicates: [(entry: LedgerEntry, retained: LedgerEntry)] = []
+        while try query.next() {
+            let entry = try readEntry(from: query)
+            guard let tap = TransitTap(entry) else { continue }
+            if let retained = retainedByTap[tap], entry.date.timeIntervalSince(retained.date) <= TransitTap.duplicateWindow {
+                duplicates.append((entry, retained))
+            } else {
+                retainedByTap[tap] = entry
+            }
+        }
+        var removed = 0
+        var marked: Set<String> = []
+        for (entry, retained) in duplicates {
+            if marked.insert(retained.id).inserted { _ = try markAsTransit(retained, in: db) }
+            removed += try markDeleted(entry.id, in: db)
+            let redirect = try db.prepare("UPDATE transit_replays SET retained_id = ? WHERE retained_id = ?")
+            try redirect.bind(retained.id, at: 1)
+            try redirect.bind(entry.id, at: 2)
+            try redirect.execute()
+            try saveTransitReplay(id: entry.id, retainedID: retained.id, in: db)
+        }
+        return removed
+    }
+
+    private func retainedTransitID(for id: String, in db: SQLiteConnection) throws -> String? {
+        let query = try db.prepare("SELECT retained_id FROM transit_replays WHERE id = ?")
+        try query.bind(id, at: 1)
+        return try query.next() ? query.text(at: 0) : nil
+    }
+
+    private func saveTransitReplay(id: String, retainedID: String, in db: SQLiteConnection) throws {
+        let target = try retainedTransitID(for: retainedID, in: db) ?? retainedID
+        guard target != id else { return }
+        let insert = try db.prepare("""
+            INSERT INTO transit_replays (id, retained_id)
+            SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM ledger WHERE id = ?)
+            ON CONFLICT(id) DO NOTHING
+            """)
+        try insert.bind(id, at: 1)
+        try insert.bind(target, at: 2)
+        try insert.bind(id, at: 3)
+        try insert.execute()
+    }
+
+    private func readTransitReplays(from db: SQLiteConnection) throws -> [String: String] {
+        let query = try db.prepare("SELECT id, retained_id FROM transit_replays")
+        var replays: [String: String] = [:]
+        while try query.next() {
+            guard let id = query.text(at: 0), UUID(uuidString: id) != nil,
+                  let retained = query.text(at: 1), UUID(uuidString: retained) != nil, id != retained else {
+                throw LedgerError.invalidBackup
+            }
+            replays[id] = retained
+        }
+        return replays
     }
 
     private func bindFields(_ entry: LedgerEntry, to query: SQLiteStatement, startingAt index: Int32) throws {

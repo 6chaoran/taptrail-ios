@@ -18,8 +18,7 @@ struct LedgerView: View {
 
     private var pendingEntries: [LedgerEntry] {
         model.entries.filter { entry in
-            let status = entry.status
-            return model.suspectedIDs.contains(entry.id) || (status != .posted && status != .excludedDuplicate)
+            model.suspectedIDs.contains(entry.id) || entry.status.needsAttention
         }
     }
 
@@ -205,8 +204,13 @@ struct LedgerView: View {
 
     private func entryDetails(_ entry: LedgerEntry) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(entry.merchant ?? "未知商户")
+            Text(entry.merchant ?? (entry.tapKind == .regular ? "未知商户" : "交通刷卡"))
                 .font(.subheadline.weight(.semibold))
+            if entry.tapKind != .regular {
+                Text(entry.tapKind.title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(TapPalette.azure)
+            }
             Text(entry.category.title)
                 .font(.caption)
                 .foregroundStyle(entry.category == .uncategorized ? TapPalette.azure : TapPalette.faded)
@@ -217,11 +221,13 @@ struct LedgerView: View {
     private func entryAmount(_ entry: LedgerEntry, status: LedgerEntry.Status,
                              alignment: HorizontalAlignment) -> some View {
         VStack(alignment: alignment, spacing: 4) {
-            if let amount = entry.amount {
+            if status == .tapIn {
+                Text("N/A").font(.subheadline.weight(.medium)).foregroundStyle(TapPalette.faded)
+            } else if let amount = entry.amount, status != .farePending {
                 Text(entry.currency.map { amount.formatted(.currency(code: $0)) } ?? LedgerEntry.text(for: amount))
                     .font(.subheadline.weight(.semibold).monospacedDigit())
             }
-            if status != .posted {
+            if status != .posted && status != .tapIn {
                 Text(status.title).font(.caption.weight(.medium)).foregroundStyle(TapPalette.amber)
             }
             if entry.isPossibleTransit && status != .excludedDuplicate {

@@ -3,7 +3,7 @@ import Foundation
 
 struct RecordPaymentIntent: AppIntent {
     static let title: LocalizedStringResource = "记录 Apple Pay 消费"
-    static let description = IntentDescription("把交易记入滴账。MRT 或 SimplyGo 的空金额与零元会保留为待结算。")
+    static let description = IntentDescription("把交易记入滴账。自动识别 MRT 进出站，出站车费待确认。")
     static let openAppWhenRun = false
     @available(iOS 26.0, *)
     static var supportedModes: IntentModes { .background }

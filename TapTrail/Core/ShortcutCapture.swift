@@ -2,20 +2,50 @@ import CryptoKit
 import Foundation
 
 struct TransitTap: Hashable {
-    static let duplicateWindow: TimeInterval = 5
+    static let duplicateWindow: TimeInterval = 90
+    static let incompleteWindow: TimeInterval = 5
+    static let journeyWindow: TimeInterval = 3 * 60 * 60
 
     private let card: String?
     private let merchant: String?
     private let currency: String?
 
     init?(_ entry: LedgerEntry) {
-        guard entry.duplicateReview == .unreviewed, entry.source == .shortcut,
-              entry.status == .transitPending || (entry.isPossibleTransit && entry.category == .uncategorized) else {
+        guard entry.duplicateReview == .unreviewed, entry.source == .shortcut, !entry.zeroConfirmed,
+              entry.amount == nil || entry.amount == .zero,
+              entry.isTransit || entry.category == .uncategorized else {
             return nil
         }
-        card = entry.card?.lowercased()
+        card = LedgerEntry.merchantKey(entry.card)
         merchant = LedgerEntry.merchantKey(entry.merchant)
         currency = entry.currency
+    }
+
+    static func matches(_ a: LedgerEntry, _ b: LedgerEntry) -> Bool {
+        guard let left = Self(a), let right = Self(b), left.card == right.card,
+              left.currency == right.currency else { return false }
+        let elapsed = abs(a.date.timeIntervalSince(b.date))
+        // Anonymous, unconfirmed callbacks alone are weak evidence of a second delivery.
+        guard a.isTransit || b.isTransit else {
+            return a.isPossibleTransit && b.isPossibleTransit && elapsed <= incompleteWindow && left == right
+        }
+        // The Shortcut may flag only the blank callback and leave the zero one unflagged.
+        if (!a.isTransit && a.merchant != nil) || (!b.isTransit && b.merchant != nil) {
+            return left.card != nil && left.merchant == right.merchant && elapsed <= duplicateWindow
+        }
+        if left.card == nil && (left.merchant == nil || right.merchant == nil) && !(a.isTransit && b.isTransit) {
+            return elapsed <= incompleteWindow
+        }
+        guard elapsed <= duplicateWindow else { return false }
+        return left.merchant == right.merchant || left.merchant == nil || right.merchant == nil ||
+            (LedgerEntry.looksLikeTransit(a.merchant) && LedgerEntry.looksLikeTransit(b.merchant))
+    }
+
+    static func sameJourneyAccount(_ a: LedgerEntry, _ b: LedgerEntry) -> Bool {
+        guard a.currency == b.currency else { return false }
+        let card = LedgerEntry.merchantKey(a.card)
+        guard card == LedgerEntry.merchantKey(b.card) else { return false }
+        return card != nil || LedgerEntry.merchantKey(a.merchant) == LedgerEntry.merchantKey(b.merchant)
     }
 }
 
@@ -81,7 +111,7 @@ struct ShortcutCaptureLog: Codable, Identifiable, Sendable {
             case .inserted: "已新增记录"
             case .reusedID: "已按记录 ID 复用"
             case .matchedReplay: "已复用重复送达的交易"
-            case .mergedTransit: "已合并 5 秒内的重复交通记录"
+            case .mergedTransit: "已合并重复刷卡记录"
             case .failed: "保存失败"
             }
         }

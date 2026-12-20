@@ -9,6 +9,8 @@ struct LedgerEntry: Identifiable, Equatable, Sendable {
     let currency: String?
     let location: String?
     let isTransit: Bool
+    let tapKind: TapKind
+    let automaticTap: Bool
     let zeroConfirmed: Bool
     let source: Source
     let duplicateReview: DuplicateReview
@@ -16,6 +18,18 @@ struct LedgerEntry: Identifiable, Equatable, Sendable {
 
     enum Source: String, Sendable {
         case shortcut, manual
+    }
+
+    enum TapKind: String, CaseIterable, Sendable {
+        case regular, tapIn, tapOut
+
+        var title: String {
+            switch self {
+            case .regular: "普通交通"
+            case .tapIn: "进站 · Tap In"
+            case .tapOut: "出站 · Tap Out"
+            }
+        }
     }
 
     enum Category: String, CaseIterable, Sendable {
@@ -49,11 +63,17 @@ struct LedgerEntry: Identifiable, Equatable, Sendable {
     }
 
     enum Status: String, CaseIterable, Sendable {
-        case posted, transitPending, needsAmount, needsCurrency, needsZeroConfirmation, excludedDuplicate
+        case posted, tapIn, farePending, transitPending, needsAmount, needsCurrency, needsZeroConfirmation, excludedDuplicate
+
+        var needsAttention: Bool {
+            self != .posted && self != .tapIn && self != .excludedDuplicate
+        }
 
         var title: String {
             switch self {
             case .posted: "已记账"
+            case .tapIn: "已进站"
+            case .farePending: "车费待确认"
             case .transitPending: "交通待结算"
             case .needsAmount: "待补金额"
             case .needsCurrency: "待确认币种"
@@ -65,8 +85,9 @@ struct LedgerEntry: Identifiable, Equatable, Sendable {
 
     var status: Status {
         if duplicateReview == .exclude { return .excludedDuplicate }
+        if tapKind == .tapIn { return .tapIn }
         if isTransit && (amount == nil || (amount == .zero && !zeroConfirmed)) {
-            return .transitPending
+            return tapKind == .tapOut ? .farePending : .transitPending
         }
         guard let amount else { return .needsAmount }
         guard currency != nil else { return .needsCurrency }
@@ -90,17 +111,22 @@ struct LedgerEntry: Identifiable, Equatable, Sendable {
         zeroConfirmed: Bool = false,
         source: Source,
         duplicateReview: DuplicateReview = .unreviewed,
-        category: Category? = nil
+        category: Category? = nil,
+        tapKind: TapKind = .regular,
+        automaticTap: Bool = false
     ) {
         self.id = id
         self.date = date
         self.card = Self.clean(card)
         self.merchant = Self.clean(merchant)
-        self.amount = amount
+        let kind = isTransit ? tapKind : .regular
+        self.tapKind = kind
+        self.automaticTap = automaticTap && kind != .regular && !zeroConfirmed && (amount == nil || amount == .zero)
+        self.amount = kind == .tapIn ? nil : amount
         self.currency = Self.currencyCode(currency)
         self.location = Self.clean(location)
         self.isTransit = isTransit
-        self.zeroConfirmed = amount == .zero && zeroConfirmed
+        self.zeroConfirmed = self.amount == .zero && zeroConfirmed
         self.source = source
         self.duplicateReview = duplicateReview
         self.category = category ?? (isTransit ? .transport : .uncategorized)
@@ -115,15 +141,16 @@ struct LedgerEntry: Identifiable, Equatable, Sendable {
         }
 
         var previous: [Payment: LedgerEntry] = [:]
-        var pendingMatches: [ShortcutReplayKey: String] = [:]
+        var recentTaps: [LedgerEntry] = []
         var suspected: Set<String> = []
         for entry in entries.sorted(by: { $0.date < $1.date }) {
-            if entry.duplicateReview == .unreviewed, let key = ShortcutReplayKey(entry) {
-                if let match = pendingMatches[key] {
-                    suspected.insert(match)
+            if TransitTap(entry) != nil {
+                recentTaps.removeAll { entry.date.timeIntervalSince($0.date) > TransitTap.duplicateWindow }
+                for match in recentTaps where TransitTap.matches(match, entry) {
+                    suspected.insert(match.id)
                     suspected.insert(entry.id)
                 }
-                pendingMatches[key] = entry.id
+                recentTaps.append(entry)
             }
             guard entry.source == .shortcut, !entry.isTransit, entry.status == .posted,
                   entry.duplicateReview == .unreviewed, let merchant = entry.merchant,
@@ -153,7 +180,7 @@ struct LedgerEntry: Identifiable, Equatable, Sendable {
     func categorized(as category: Category) -> Self {
         Self(id: id, date: date, card: card, merchant: merchant, amount: amount, currency: currency,
              location: location, isTransit: isTransit, zeroConfirmed: zeroConfirmed, source: source,
-             duplicateReview: duplicateReview, category: category)
+             duplicateReview: duplicateReview, category: category, tapKind: tapKind, automaticTap: automaticTap)
     }
 
     static func currencyCode(_ value: String?) -> String? {
@@ -165,7 +192,7 @@ struct LedgerEntry: Identifiable, Equatable, Sendable {
     static func looksLikeTransit(_ merchant: String?) -> Bool {
         guard let merchant = clean(merchant) else { return false }
         return merchant.range(
-            of: #"\b(?:mrt|simply\s*go|transit\s*link|bus/mrt)\b"#,
+            of: #"\b(?:s?mrt|simply\s*go|transit\s*link|bus/mrt)\b"#,
             options: [.caseInsensitive, .regularExpression]
         ) != nil
     }
@@ -197,7 +224,7 @@ enum LedgerCSV {
     static func export(_ entries: [LedgerEntry], timeZone: TimeZone = .autoupdatingCurrent) -> String {
         let header = [
             "日期时间 (UTC)", "卡片", "商户", "金额", "币种", "地点", "状态", "交通", "来源", "记录 ID",
-            "类别", "账本时间（含时区偏移）"
+            "类别", "账本时间（含时区偏移）", "交通类型"
         ]
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -211,7 +238,7 @@ enum LedgerCSV {
                 entry.amount.map(LedgerEntry.text(for:)) ?? "", entry.currency ?? "",
                 safeText(entry.location), entry.status.title, entry.isTransit ? "是" : "否",
                 entry.source == .shortcut ? "快捷指令" : "手动", entry.id,
-                entry.category.title, localFormatter.string(from: entry.date)
+                entry.category.title, localFormatter.string(from: entry.date), entry.isTransit ? entry.tapKind.title : ""
             ]
         }
         return ([header] + records).map { row in

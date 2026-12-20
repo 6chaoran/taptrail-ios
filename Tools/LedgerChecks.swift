@@ -82,6 +82,7 @@ enum LedgerChecks {
         try checkCapturedPaymentTimes()
         try await checkTransitCaptures(in: root)
         try checkTransitUpgrade(in: root)
+        try await checkJourneys(in: root)
         try checkCaptureHistory(in: root)
 
         let concurrent = LedgerStore(url: root.appendingPathComponent("concurrent.sqlite"))
@@ -127,8 +128,8 @@ enum LedgerChecks {
                     outcomes.filter { $0 == .matchedReplay }.count == 6,
                     "Concurrent deliveries with the same original timestamp yield one row")
         let initial = try store.captureShortcut(incoming, time: time, hasExplicitID: false).entry
-        try require(initial.isTransit && initial.category == .transport && initial.status == .transitPending,
-                    "A repeated incomplete capture becomes pending transit")
+        try require(initial.isTransit && initial.category == .transport && initial.status == .tapIn,
+                    "A repeated incomplete capture becomes a tap in")
         let corrected = LedgerEntry(id: initial.id, date: initial.date, card: initial.card, merchant: "MRT",
                                     amount: 2, currency: "SGD", location: nil, isTransit: true, source: .shortcut)
         try store.update(corrected)
@@ -186,6 +187,117 @@ enum LedgerChecks {
         } catch LedgerError.deletedRecord {}
     }
 
+    private static func checkJourneys(in root: URL) async throws {
+        let store = LedgerStore(url: root.appendingPathComponent("journeys.sqlite"))
+        let start = ISO8601DateFormatter().date(from: "2026-12-06T23:55:30+08:00")!
+        @Sendable func ride(_ offset: TimeInterval, card: String? = "Test card", merchant: String? = "BUS/MRT",
+                            amount: Decimal? = nil, transit: Bool = true, currency: String = "SGD") -> LedgerEntry {
+            LedgerEntry(date: start.addingTimeInterval(offset), card: card, merchant: merchant, amount: amount,
+                        currency: currency, location: nil, isTransit: transit, source: .shortcut)
+        }
+        @Sendable func deliver(_ entry: LedgerEntry, to ledger: LedgerStore = store) throws -> LedgerEntry {
+            try ledger.captureShortcut(entry, time: .init(date: entry.date, source: .shortcutDate), hasExplicitID: true).entry
+        }
+        let first = try deliver(ride(0, merchant: nil))
+        try require(first.tapKind == .tapIn && first.status == .tapIn && first.amount == nil && !first.status.needsAttention,
+                    "A Shortcut transit flag without a merchant starts an unpriced trip")
+        let duplicate = ride(28, card: " TEST  Card ", amount: 0)
+        let retained = try deliver(duplicate)
+        try require(retained.id == first.id && retained.merchant == "BUS/MRT" && retained.date == start,
+                    "A delayed zero callback with a merchant enriches the blank original without changing the time")
+        try require(try deliver(ride(90, merchant: "SimplyGo")).id == first.id, "Known MRT aliases merge up to 90 seconds")
+        try require(try deliver(ride(40, card: "Second")).tapKind == .tapIn, "A different card starts its own trip")
+        try require(try deliver(ride(40, currency: "USD")).tapKind == .tapIn, "Different currencies stay separate")
+        try require(try deliver(ride(60, amount: 3)).status == .posted, "A real fare is never swallowed")
+        try require(try deliver(ride(200, merchant: "Cafe", amount: 5, transit: false)).status == .posted,
+                    "An ordinary purchase does not end an open trip")
+        let exit = try deliver(ride(900, merchant: "SMRT", amount: 0))
+        try require(exit.tapKind == .tapOut && exit.status == .farePending && exit.amount == nil,
+                    "After midnight only the exit needs a fare")
+        try require(try deliver(ride(908, merchant: nil, transit: false)).id == exit.id,
+                    "A missing merchant and flag do not create a second exit")
+        let interval = DateInterval(start: start, duration: 1800)
+        let pending = SpendingSummary(entries: [retained, exit], interval: interval)
+        try require(pending.totals.isEmpty && pending.categories.isEmpty && pending.pendingCount == 1,
+                    "No phantom spending or open fare for an entrance")
+        let csv = LedgerCSV.export([retained, exit])
+        try require(csv.contains("Tap In") && csv.contains("Tap Out") && csv.contains("车费待确认"), "Export the tap direction and state")
+        let settled = LedgerEntry(id: exit.id, date: exit.date, card: exit.card, merchant: exit.merchant, amount: 2.05,
+                                  currency: "SGD", location: nil, isTransit: true, source: .shortcut, tapKind: .tapOut)
+        try store.update(settled)
+        let paid = SpendingSummary(entries: [retained, settled], interval: interval)
+        try require(paid.totals == [.init(currency: "SGD", amount: 2.05)] && paid.pendingCount == 0,
+                    "Only the confirmed exit contributes to spending")
+        try require(try deliver(ride(1200)).tapKind == .tapIn, "A settled exit closes the trip")
+        try require(try deliver(ride(1500, merchant: nil, transit: false)).tapKind == .tapOut,
+                    "Use the previous entrance to recognize a blank exit on this card")
+        try require(try deliver(ride(1800, merchant: "Cafe", transit: false)).status == .needsAmount,
+                    "Named non-transit merchants with missing amounts remain ordinary")
+        try require(try deliver(ride(11_000, card: "Second")).tapKind == .tapIn, "An old unmatched entrance expires")
+        let mixed = try deliver(ride(12, card: "Third", merchant: "Rail", amount: 0, transit: false))
+        let flagged = try deliver(ride(44, card: "Third", merchant: "Rail"))
+        try require(mixed.id == flagged.id && flagged.status == .tapIn,
+                    "Only the blank amount triggered the user's transit rule, and it arrived second")
+        let anonymous = try deliver(ride(50, card: nil, merchant: nil))
+        try require(try deliver(ride(65, card: nil, merchant: nil, amount: 0)).id == anonymous.id,
+                    "Explicitly flagged taps can merge even without merchant or card fields")
+        try require(try deliver(ride(1000, card: nil, merchant: nil)).status == .farePending,
+                    "An explicitly flagged anonymous exit can close an anonymous entrance")
+        let snapshot = root.appendingPathComponent("journeys-backup.sqlite")
+        try store.snapshot(to: snapshot)
+        let restored = LedgerStore(url: root.appendingPathComponent("journeys-restored.sqlite"))
+        _ = try restored.restore(from: snapshot)
+        try require(try restored.entries() == store.entries(), "Backup restores directions, amounts and automatic flags")
+        try require(try deliver(duplicate, to: restored).id == first.id, "Merged IDs survive restore")
+        try require(try deliver(ride(11_300, card: "Second"), to: restored).status == .farePending,
+                    "Continue a journey on a restored device")
+
+        let delayed = LedgerStore(url: root.appendingPathComponent("delayed.sqlite"))
+        let later = try deliver(ride(600), to: delayed)
+        _ = try deliver(ride(0), to: delayed)
+        try require(try delayed.entries().first { $0.id == later.id }?.status == .farePending,
+                    "A delayed entrance corrects a previously inferred direction")
+        let corrected = LedgerEntry(id: later.id, date: later.date, card: later.card, merchant: later.merchant,
+                                    amount: nil, currency: "SGD", location: nil, isTransit: true,
+                                    source: .shortcut, tapKind: .tapIn)
+        try delayed.update(corrected)
+        _ = try deliver(ride(230), to: delayed)
+        try require(try delayed.entries().contains(corrected), "A manual direction is never overwritten by a late arrival")
+        try require(try deliver(ride(800), to: delayed).tapKind == .tapOut, "The next tap respects a manually corrected entrance")
+
+        let parallel = LedgerStore(url: root.appendingPathComponent("concurrent-taps.sqlite"))
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for offset in [0, 14, 20, 720, 730, 734] {
+                group.addTask {
+                    _ = try deliver(ride(Double(offset), merchant: offset == 14 ? nil : "MRT",
+                                         amount: offset.isMultiple(of: 3) ? .zero : nil), to: parallel)
+                }
+            }
+            try await group.waitForAll()
+        }
+        try require(try parallel.entries().map(\.status) == [.farePending, .tapIn],
+                    "Concurrent callbacks with independent UUIDs leave exactly one entrance and one exit")
+
+        let legacy = LedgerStore(url: root.appendingPathComponent("journeys-v4.sqlite"))
+        let old = [ride(0), ride(22, merchant: nil), ride(630)]
+        for item in old { _ = try legacy.capture(item) }
+        var handle: OpaquePointer?
+        try require(sqlite3_open(legacy.url.path, &handle) == SQLITE_OK, "Open a version-four fixture")
+        defer { sqlite3_close(handle) }
+        try require(sqlite3_exec(handle, """
+            ALTER TABLE ledger DROP COLUMN tap_kind;
+            ALTER TABLE ledger DROP COLUMN automatic_tap;
+            PRAGMA user_version = 4;
+            """, nil, nil, nil) == SQLITE_OK, "Prepare a version-four fixture")
+        let upgraded = LedgerStore(url: root.appendingPathComponent("restored-v4.sqlite"))
+        _ = try upgraded.restore(from: legacy.url)
+        for ledger in [upgraded, legacy] {
+            let rows = try ledger.entries()
+            try require(rows == old.reversed() && LedgerEntry.suspectedDuplicates(in: rows) == Set(old.prefix(2).map(\.id)),
+                        "Upgrading v4 preserves historical amounts and flags ambiguous duplicates for review")
+        }
+    }
+
     private static func checkTransitUpgrade(in root: URL) throws {
         let legacy = LedgerStore(url: root.appendingPathComponent("transit-version-three.sqlite"))
         let start = Date(timeIntervalSince1970: 1_790_000_000)
@@ -207,7 +319,7 @@ enum LedgerChecks {
         let opened = sqlite3_open(legacy.url.path, &handle)
         defer { sqlite3_close(handle) }
         try require(opened == SQLITE_OK, "Open the version-three fixture")
-        let downgraded = sqlite3_exec(handle, "DROP TABLE transit_replays; PRAGMA user_version = 3;", nil, nil, nil)
+        let downgraded = sqlite3_exec(handle, "ALTER TABLE ledger DROP COLUMN tap_kind; ALTER TABLE ledger DROP COLUMN automatic_tap; DROP TABLE transit_replays; PRAGMA user_version = 3;", nil, nil, nil)
         try require(downgraded == SQLITE_OK, "Prepare the version-three fixture")
         let restored = LedgerStore(url: root.appendingPathComponent("transit-from-v3.sqlite"))
         _ = try restored.restore(from: legacy.url)
@@ -310,7 +422,7 @@ enum LedgerChecks {
         let opened = sqlite3_open(legacyURL.path, &handle)
         defer { sqlite3_close(handle) }
         try require(opened == SQLITE_OK, "Open the version-two fixture")
-        let downgraded = sqlite3_exec(handle, "DROP TABLE transit_replays; DROP TABLE merchant_categories; PRAGMA user_version = 2;",
+        let downgraded = sqlite3_exec(handle, "ALTER TABLE ledger DROP COLUMN tap_kind; ALTER TABLE ledger DROP COLUMN automatic_tap; DROP TABLE transit_replays; DROP TABLE merchant_categories; PRAGMA user_version = 2;",
                                       nil, nil, nil)
         try require(downgraded == SQLITE_OK, "Prepare a version-two database without stored rules")
         let fromV2 = LedgerStore(url: root.appendingPathComponent("categories-v2-restored.sqlite"))

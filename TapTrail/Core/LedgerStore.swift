@@ -4,9 +4,9 @@ import SQLite3
 struct LedgerStore: Sendable {
     let url: URL
     private static let applicationID: Int64 = 1_414_817_108
-    private static let schemaVersion: Int64 = 4
+    private static let schemaVersion: Int64 = 5
     private static let legacyColumns = "id, date, card, merchant, amount, currency, location, transit, zero_confirmed, source, duplicate_review"
-    private static let columns = "\(legacyColumns), category"
+    private static let columns = "\(legacyColumns), category, tap_kind, automatic_tap"
 
     static func local() throws -> LedgerStore {
         let directory = try FileManager.default.url(
@@ -50,18 +50,26 @@ struct LedgerStore: Sendable {
             }
             if let existing = try readEntry(id: id, in: db) {
                 if replayID != nil, let tap, tap == TransitTap(existing), !existing.isTransit {
-                    return (try markAsTransit(existing, in: db), .mergedTransit)
+                    return (try recordTap(existing, supplement: entry, in: db), .mergedTransit)
                 }
                 return (existing, replayID == nil ? .reusedID : .matchedReplay)
             }
             guard try !isDeleted(id, in: db) else { throw LedgerError.deletedRecord }
-            if let tap, let retained = try matchingTransitTap(tap, near: entry.date, in: db) {
+            if tap != nil, let retained = try matchingTransitTap(entry, in: db) {
                 if hasExplicitID || replayID != nil {
                     try saveTransitReplay(id: id, retainedID: retained.id, in: db)
                 }
-                return (try markAsTransit(retained, in: db), .mergedTransit)
+                if retained.tapKind == .regular && !retained.isTransit {
+                    return (try recordTap(retained, supplement: entry, in: db), .mergedTransit)
+                }
+                return (try completeTap(retained, with: entry, in: db), .mergedTransit)
             }
-            return try saveCapture(entry, id: id, learnCategory: false, in: db)
+            let result = try saveCapture(entry, id: id, learnCategory: false, in: db)
+            if tap != nil, result.outcome == .inserted {
+                let saved = try recordTap(result.entry, in: db)
+                return (saved, .inserted)
+            }
+            return result
         }
     }
 
@@ -85,10 +93,11 @@ struct LedgerStore: Sendable {
         try db.transaction {
             let statement = try db.prepare("""
                 UPDATE ledger SET date = ?, card = ?, merchant = ?, amount = ?, currency = ?, location = ?,
-                    transit = ?, zero_confirmed = ?, source = ?, duplicate_review = ?, category = ? WHERE id = ?
+                    transit = ?, zero_confirmed = ?, source = ?, duplicate_review = ?, category = ?,
+                    tap_kind = ?, automatic_tap = ? WHERE id = ?
                 """)
             try bindFields(entry, to: statement, startingAt: 1)
-            try statement.bind(entry.id, at: 12)
+            try statement.bind(entry.id, at: 14)
             try statement.execute()
             guard db.changes == 1 else { throw LedgerError.invalidRecord }
             if learnCategory, let key = LedgerEntry.merchantKey(entry.merchant) {
@@ -129,7 +138,7 @@ struct LedgerStore: Sendable {
         guard try source.integer("PRAGMA application_id") == Self.applicationID,
               (1...Self.schemaVersion).contains(version),
               try source.string("PRAGMA quick_check") == "ok" else { throw LedgerError.invalidBackup }
-        let records = try readEntries(from: source, hasCategories: version >= 2)
+        let records = try readEntries(from: source, version: version)
         let deletedIDs = version >= 2 ? try readDeletedIDs(from: source) : []
         let merchantRules = version >= 3 ? try readMerchantCategories(from: source) : nil
         let transitReplays = version >= 4 ? try readTransitReplays(from: source) : [:]
@@ -169,7 +178,8 @@ struct LedgerStore: Sendable {
         let db = try SQLiteConnection(url: url, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
         if try db.integer("PRAGMA user_version") < Self.schemaVersion {
             try db.transaction {
-                switch try db.integer("PRAGMA user_version") {
+                let originalVersion = try db.integer("PRAGMA user_version")
+                switch originalVersion {
                 case 0:
                     try createSchema(in: db)
                     fallthrough
@@ -199,7 +209,7 @@ struct LedgerStore: Sendable {
                         UPDATE metadata SET revision = revision + 1 WHERE id = 1 AND revision > 0;
                         PRAGMA user_version = 3;
                         """)
-                    try seedMerchantCategories(in: db)
+                    try seedMerchantCategories(in: db, version: 3)
                     fallthrough
                 case 3:
                     guard try db.integer("PRAGMA application_id") == Self.applicationID else {
@@ -212,7 +222,20 @@ struct LedgerStore: Sendable {
                         UPDATE metadata SET revision = revision + 1 WHERE id = 1 AND revision > 0;
                         PRAGMA user_version = 4;
                         """)
-                    _ = try removeDuplicateTransitTaps(in: db)
+                    fallthrough
+                case 4:
+                    guard try db.integer("PRAGMA application_id") == Self.applicationID else {
+                        throw LedgerError.invalidBackup
+                    }
+                    try db.execute("""
+                        ALTER TABLE ledger ADD COLUMN tap_kind TEXT NOT NULL DEFAULT 'regular'
+                            CHECK(tap_kind IN ('regular', 'tapIn', 'tapOut'));
+                        ALTER TABLE ledger ADD COLUMN automatic_tap INTEGER NOT NULL DEFAULT 0
+                            CHECK(automatic_tap IN (0, 1));
+                        UPDATE metadata SET revision = revision + 1 WHERE id = 1 AND revision > 0;
+                        PRAGMA user_version = 5;
+                        """)
+                    if originalVersion < 4 { _ = try removeDuplicateTransitTaps(in: db) }
                 default:
                     break
                 }
@@ -226,9 +249,9 @@ struct LedgerStore: Sendable {
         return db
     }
 
-    private func seedMerchantCategories(in db: SQLiteConnection) throws {
+    private func seedMerchantCategories(in db: SQLiteConnection, version: Int64 = Self.schemaVersion) throws {
         var categoriesByMerchant: [String: Set<LedgerEntry.Category>] = [:]
-        for entry in try readEntries(from: db) where entry.category != .uncategorized && entry.status != .excludedDuplicate {
+        for entry in try readEntries(from: db, version: version) where entry.category != .uncategorized && entry.status != .excludedDuplicate {
             guard let key = LedgerEntry.merchantKey(entry.merchant) else { continue }
             categoriesByMerchant[key, default: []].insert(entry.category)
         }
@@ -294,15 +317,15 @@ struct LedgerStore: Sendable {
         let id = overridingID ?? entry.id
         let statement = try db.prepare("""
             INSERT INTO ledger (\(Self.columns))
-            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             WHERE NOT EXISTS (SELECT 1 FROM deleted_ledger WHERE id = ?)
                 AND NOT EXISTS (SELECT 1 FROM transit_replays WHERE id = ?)
             ON CONFLICT(id) DO NOTHING
             """)
         try statement.bind(id, at: 1)
         try bindFields(entry, to: statement, startingAt: 2)
-        try statement.bind(id, at: 13)
-        try statement.bind(id, at: 14)
+        try statement.bind(id, at: 15)
+        try statement.bind(id, at: 16)
         try statement.execute()
         return db.changes
     }
@@ -339,19 +362,85 @@ struct LedgerStore: Sendable {
         return try query.next()
     }
 
-    private func matchingTransitTap(_ tap: TransitTap, near date: Date, in db: SQLiteConnection) throws -> LedgerEntry? {
+    private func matchingTransitTap(_ entry: LedgerEntry, in db: SQLiteConnection) throws -> LedgerEntry? {
+        let date = entry.date
         let query = try db.prepare("""
             SELECT \(Self.columns) FROM ledger
             WHERE date BETWEEN ? AND ? AND source = 'shortcut' AND duplicate_review = 0
-            ORDER BY rowid
+            ORDER BY abs(date - ?), rowid
             """)
         try query.bind(date.addingTimeInterval(-TransitTap.duplicateWindow).timeIntervalSince1970, at: 1)
         try query.bind(date.addingTimeInterval(TransitTap.duplicateWindow).timeIntervalSince1970, at: 2)
+        try query.bind(date.timeIntervalSince1970, at: 3)
         while try query.next() {
             let candidate = try readEntry(from: query)
-            if TransitTap(candidate) == tap { return candidate }
+            if TransitTap.matches(candidate, entry) { return candidate }
         }
         return nil
+    }
+
+    private func completeTap(_ entry: LedgerEntry, with other: LedgerEntry, in db: SQLiteConnection) throws -> LedgerEntry {
+        guard (entry.merchant == nil && other.merchant != nil) ||
+                (entry.location == nil && other.location != nil) else { return entry }
+        let update = try db.prepare("UPDATE ledger SET merchant = COALESCE(merchant, ?), location = COALESCE(location, ?) WHERE id = ?")
+        try update.bind(other.merchant, at: 1)
+        try update.bind(other.location, at: 2)
+        try update.bind(entry.id, at: 3)
+        try update.execute()
+        guard let saved = try readEntry(id: entry.id, in: db) else { throw LedgerError.invalidRecord }
+        return saved
+    }
+
+    private func adjacentTap(to entry: LedgerEntry, earlier: Bool, in db: SQLiteConnection) throws -> LedgerEntry? {
+        let bound = entry.date.addingTimeInterval(earlier ? -TransitTap.journeyWindow : TransitTap.journeyWindow)
+        let order = earlier ? "DESC" : "ASC"
+        let query = try db.prepare("""
+            SELECT \(Self.columns) FROM ledger
+            WHERE date BETWEEN ? AND ? AND date != ? AND tap_kind != 'regular' AND duplicate_review != 2
+            ORDER BY date \(order), rowid
+            """)
+        try query.bind(min(bound, entry.date).timeIntervalSince1970, at: 1)
+        try query.bind(max(bound, entry.date).timeIntervalSince1970, at: 2)
+        try query.bind(entry.date.timeIntervalSince1970, at: 3)
+        while try query.next() {
+            let candidate = try readEntry(from: query)
+            if TransitTap.sameJourneyAccount(entry, candidate) { return candidate }
+        }
+        return nil
+    }
+
+    /// Called inside the same immediate transaction as deduplication and insertion.
+    private func recordTap(_ incoming: LedgerEntry, supplement: LedgerEntry? = nil, in db: SQLiteConnection) throws -> LedgerEntry {
+        let entry = try supplement.map { try completeTap(incoming, with: $0, in: db) } ?? incoming
+        let previous = try adjacentTap(to: entry, earlier: true, in: db)
+        let exiting = previous?.tapKind == .tapIn
+        // A lone blank transaction is ambiguous. A repeat or an open trip on this card supplies context.
+        let matchesEntrance = entry.card != nil && exiting &&
+            (entry.isPossibleTransit || LedgerEntry.merchantKey(entry.merchant) == LedgerEntry.merchantKey(previous?.merchant))
+        guard entry.isTransit || supplement != nil || matchesEntrance else { return entry }
+        let saved = try assignTap(entry, kind: exiting ? .tapOut : .tapIn, in: db)
+        // A delayed Shortcut may arrive after the exit. Stop at manual corrections or a settled fare.
+        var current = saved
+        while let next = try adjacentTap(to: current, earlier: false, in: db),
+              next.automaticTap, next.duplicateReview == .unreviewed {
+            let expected: LedgerEntry.TapKind = current.tapKind == .tapIn ? .tapOut : .tapIn
+            if next.tapKind == expected { break }
+            current = try assignTap(next, kind: expected, in: db)
+        }
+        return saved
+    }
+
+    private func assignTap(_ entry: LedgerEntry, kind: LedgerEntry.TapKind, in db: SQLiteConnection) throws -> LedgerEntry {
+        let update = try db.prepare("""
+            UPDATE ledger SET transit = 1, tap_kind = ?, automatic_tap = 1, amount = NULL,
+                category = CASE WHEN transit = 0 THEN 'transport' ELSE category END
+            WHERE id = ? AND zero_confirmed = 0 AND (amount IS NULL OR amount = '0')
+            """)
+        try update.bind(kind.rawValue, at: 1)
+        try update.bind(entry.id, at: 2)
+        try update.execute()
+        guard db.changes == 1, let updated = try readEntry(id: entry.id, in: db) else { throw LedgerError.invalidRecord }
+        return updated
     }
 
     private func markAsTransit(_ entry: LedgerEntry, in db: SQLiteConnection) throws -> LedgerEntry {
@@ -367,7 +456,7 @@ struct LedgerStore: Sendable {
     private func removeDuplicateTransitTaps(in db: SQLiteConnection) throws -> Int {
         let query = try db.prepare("""
             SELECT \(Self.columns) FROM ledger
-            WHERE source = 'shortcut' AND duplicate_review = 0 AND zero_confirmed = 0
+            WHERE source = 'shortcut' AND duplicate_review = 0 AND zero_confirmed = 0 AND tap_kind = 'regular'
                 AND (merchant IS NULL OR transit = 1)
             ORDER BY date, rowid
             """)
@@ -376,7 +465,7 @@ struct LedgerStore: Sendable {
         while try query.next() {
             let entry = try readEntry(from: query)
             guard let tap = TransitTap(entry) else { continue }
-            if let retained = retainedByTap[tap], entry.date.timeIntervalSince(retained.date) <= TransitTap.duplicateWindow {
+            if let retained = retainedByTap[tap], entry.date.timeIntervalSince(retained.date) <= TransitTap.incompleteWindow {
                 duplicates.append((entry, retained))
             } else {
                 retainedByTap[tap] = entry
@@ -441,10 +530,13 @@ struct LedgerStore: Sendable {
         try query.bind(entry.source.rawValue, at: index + 8)
         try query.bind(entry.duplicateReview.rawValue, at: index + 9)
         try query.bind(entry.category.rawValue, at: index + 10)
+        try query.bind(entry.tapKind.rawValue, at: index + 11)
+        try query.bind(entry.automaticTap, at: index + 12)
     }
 
-    private func readEntries(from db: SQLiteConnection, hasCategories: Bool = true) throws -> [LedgerEntry] {
-        let columns = hasCategories ? Self.columns : "\(Self.legacyColumns), NULL AS category"
+    private func readEntries(from db: SQLiteConnection, version: Int64 = Self.schemaVersion) throws -> [LedgerEntry] {
+        let category = version >= 2 ? "category" : "NULL AS category"
+        let columns = version >= 5 ? Self.columns : "\(Self.legacyColumns), \(category), 'regular', 0"
         let query = try db.prepare("SELECT \(columns) FROM ledger ORDER BY date DESC, id")
         var entries: [LedgerEntry] = []
         while try query.next() {
@@ -457,7 +549,8 @@ struct LedgerStore: Sendable {
         guard let id = query.text(at: 0), UUID(uuidString: id) != nil,
               let source = query.text(at: 9).flatMap(LedgerEntry.Source.init(rawValue:)),
               let reviewValue = Int32(exactly: query.integer(at: 10)),
-              let duplicateReview = LedgerEntry.DuplicateReview(rawValue: reviewValue) else {
+              let duplicateReview = LedgerEntry.DuplicateReview(rawValue: reviewValue),
+              let kind = query.text(at: 12).flatMap(LedgerEntry.TapKind.init(rawValue:)) else {
             throw LedgerError.invalidRecord
         }
         let rawAmount = query.text(at: 4)
@@ -469,7 +562,8 @@ struct LedgerStore: Sendable {
             currency: query.text(at: 5), location: query.text(at: 6),
             isTransit: query.integer(at: 7) == 1, zeroConfirmed: query.integer(at: 8) == 1,
             source: source, duplicateReview: duplicateReview,
-            category: query.text(at: 11).flatMap(LedgerEntry.Category.init(rawValue:))
+            category: query.text(at: 11).flatMap(LedgerEntry.Category.init(rawValue:)),
+            tapKind: kind, automaticTap: query.integer(at: 13) == 1
         )
     }
 }

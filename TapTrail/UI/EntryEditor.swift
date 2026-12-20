@@ -16,6 +16,7 @@ struct EntryEditor: View {
     @State private var amount: String
     @State private var currency: String
     @State private var transit: Bool
+    @State private var tapKind: LedgerEntry.TapKind
     @State private var confirmZero: Bool
     @State private var duplicateReview: LedgerEntry.DuplicateReview
     @State private var category: LedgerEntry.Category
@@ -45,6 +46,7 @@ struct EntryEditor: View {
         _amount = State(initialValue: entry?.amount.map(LedgerEntry.text(for:)) ?? "")
         _currency = State(initialValue: entry == nil ? LedgerSettings.currency : entry?.currency ?? "")
         _transit = State(initialValue: entry?.isTransit ?? false)
+        _tapKind = State(initialValue: entry?.tapKind ?? .regular)
         _confirmZero = State(initialValue: entry?.zeroConfirmed ?? false)
         _duplicateReview = State(initialValue: entry?.duplicateReview ?? .unreviewed)
         _category = State(initialValue: entry?.category ?? .uncategorized)
@@ -56,7 +58,10 @@ struct EntryEditor: View {
         return LedgerEntry.parseAmount(amount, locale: locale)
     }
 
+    private var isTapIn: Bool { transit && tapKind == .tapIn }
+
     private var valid: Bool {
+        (!isTapIn || parsedAmount == nil || parsedAmount == .zero) &&
         (LedgerEntry.clean(amount) == nil || parsedAmount != nil) &&
         (LedgerEntry.clean(currency) == nil || LedgerEntry.currencyCode(currency) != nil)
     }
@@ -81,27 +86,7 @@ struct EntryEditor: View {
                         }
                     }
                 }
-                Section {
-                    TextField("金额（可留空）", text: $amount)
-                        .keyboardType(.numbersAndPunctuation)
-                    TextField("币种代码", text: $currency)
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled()
-                    Toggle("交通交易", isOn: $transit)
-                    if parsedAmount == .zero {
-                        Toggle("确认实际金额是零", isOn: $confirmZero)
-                    }
-                } header: {
-                    Text("入账")
-                } footer: {
-                    if !valid {
-                        Text("请输入有效金额和币种代码，例如 12.50 和 SGD。")
-                    } else if transit && (parsedAmount == nil || (parsedAmount == .zero && !confirmZero)) {
-                        Text("这笔交通交易会先保留为待结算。账单出金额后，可以回来补填。")
-                    } else if !transit, entry?.isPossibleTransit == true {
-                        Text("快捷指令缺少商户和有效金额。若你确认这是交通交易，请开启「交通交易」。")
-                    }
-                }
+                postingSection
                 if suspectedDuplicate || entry?.duplicateReview == .exclude || entry?.duplicateReview == .keep {
                     Section {
                         Picker("处理方式", selection: $duplicateReview) {
@@ -161,6 +146,45 @@ struct EntryEditor: View {
         .interactiveDismissDisabled(isSaving)
     }
 
+    private var postingSection: some View {
+        Section {
+            Toggle("交通交易", isOn: $transit)
+            if transit {
+                Picker("交通类型", selection: $tapKind) {
+                    ForEach(LedgerEntry.TapKind.allCases, id: \.self) { kind in
+                        Text(kind.title).tag(kind)
+                    }
+                }
+            }
+            if isTapIn && LedgerEntry.clean(amount) == nil {
+                LabeledContent("金额", value: "N/A")
+            } else {
+                TextField(transit && tapKind == .tapOut ? "车费待确认（可留空）" : "金额（可留空）", text: $amount)
+                    .keyboardType(.numbersAndPunctuation)
+            }
+            TextField("币种代码", text: $currency)
+                .textInputAutocapitalization(.characters)
+                .autocorrectionDisabled()
+            if !isTapIn && parsedAmount == .zero {
+                Toggle("确认实际金额是零", isOn: $confirmZero)
+            }
+        } header: {
+            Text("入账")
+        } footer: {
+            if isTapIn, LedgerEntry.clean(amount) != nil, parsedAmount != .zero {
+                Text("进站不计费。请先清空金额，或将交通类型改为出站。")
+            } else if !valid {
+                Text("请输入有效金额和币种代码，例如 12.50 和 SGD。")
+            } else if isTapIn {
+                Text("进站只记录时间和地点，不计入消费。若实际是出站，可在上方更改交通类型。")
+            } else if transit && (parsedAmount == nil || (parsedAmount == .zero && !confirmZero)) {
+                Text(tapKind == .tapOut ? "出站车费待确认。账单出金额后，在这里补填车费，保存后计入消费。" : "这笔交通交易会先保留为待结算。账单出金额后，可以回来补填。")
+            } else if !transit, entry?.isPossibleTransit == true {
+                Text("快捷指令缺少商户和有效金额。若你确认这是交通交易，请开启「交通交易」。")
+            }
+        }
+    }
+
     private func saveEntry() async {
         guard !isSaving else { return }
         isSaving = true
@@ -169,7 +193,9 @@ struct EntryEditor: View {
             id: entry?.id ?? UUID().uuidString, date: date, card: card, merchant: merchant,
             amount: parsedAmount, currency: currency, location: location, isTransit: transit,
             zeroConfirmed: confirmZero, source: entry?.source ?? .manual, duplicateReview: duplicateReview,
-            category: category
+            category: category, tapKind: tapKind,
+            automaticTap: entry?.automaticTap == true && entry?.tapKind == tapKind &&
+                entry?.date == date && entry?.card == LedgerEntry.clean(card)
         )
         do {
             try await save(updated, choseCategory)

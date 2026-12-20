@@ -78,7 +78,7 @@ struct SpendingSummary {
                 if status == .posted, let currency = entry.currency, let amount = entry.amount {
                     totals[currency, default: .zero] += amount
                     grouped[entry.category, default: [:]][currency, default: .zero] += amount
-                } else if status != .excludedDuplicate {
+                } else if status.needsAttention {
                     pendingCount += 1
                 }
             }
